@@ -247,7 +247,9 @@ bad:    LDI  R0, 0xBB
     bus = await boot(dut, src)
     t0 = bus.t
     assert await bus.recv() == 0x55
-    assert bus.t - t0 >= 2016, f"SRX timed out after {bus.t - t0} cycles"
+    # lower bound: the timeout itself; upper: plus the config writes and
+    # the handshake, well short of a mantissa off by 128 (6112 cycles)
+    assert 2016 <= bus.t - t0 < 2016 + 400, f"SRX timed out after {bus.t - t0} cycles"
     # SYNC, then 8 ones as data with no stuff bit: NRZI holds the level
     sym = U.encode(bytes([U.PID["ACK"]]))[:8]
     sym += [sym[-1]] * 8 + ["SE0", "SE0", "J"]
@@ -261,6 +263,21 @@ TX_CAN = """
 {body}
 done:   JMP done
 """
+
+
+@cocotb.test()
+async def test_ser_tx_back_to_back_stx(dut):
+    """STX with no other instruction between them: each STX blocks only
+    while the waiting slot is full (docs/serial_engine.md), so no byte is
+    overwritten, and the packet goes out whole."""
+    payload = bytes([0xA5, 0x3C])
+    pkt = bytes([U.PID["DATA1"]]) + payload
+    body = "\n".join(f"LDI R{i}, {b}" for i, b in enumerate([U.SYNC, *pkt[:3]]))
+    body += "\nSTX R0\nSTX R1\nSTX R2\nSTX R3"
+    bus = await boot(dut, TX_USB.format(cfg=cfg_asm(USB_CFG), body=body))
+    await ClockCycles(dut.clk, 80 * P_USB)
+    sym = symbols_of(tx_bits(bus.trace, P_USB, pins=(0, 1)))
+    assert sym == U.encode(U.data_packet("DATA1", payload)), sym
 
 
 @cocotb.test()

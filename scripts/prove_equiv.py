@@ -221,6 +221,9 @@ FORMAL_ONLY = {
     # neither fall is consumed
     ("io/pin_ctrl.v", 135): (["u_pin_ctrl.start_prev"], f"{_eq('u_pin_ctrl.start_prev')} || rcnt == 2'd0"),
     ("io/pin_ctrl.v", 136): (["u_pin_ctrl.host_go_prev"], f"{_eq('u_pin_ctrl.host_go_prev')} || rcnt == 2'd0"),
+    # the recognized-opcode bound moved down by one: SRD (24) still
+    # executes, only the debug-only illegal_op_flag (no reader) differs
+    ("cpu/core.v", 159): (["u_core.illegal_op_flag"], "1'b1"),
 }
 
 # Negative control for FORMAL_ONLY: mutants with a real pin difference
