@@ -67,7 +67,7 @@ from triage_bench import copy_tree  # noqa: E402
 VENV_ACT = ROOT / ".venv" / "bin" / "activate"
 DEFAULT_OUT = ROOT / "blind_mutation_results.jsonl"
 SRC_FILES = ["cpu/core.v", "cpu/regfile.v", "cpu/isa_defs.v", "io/cycle_counter.v",
-             "io/pin_ctrl.v", "mem/mem.v", "top.v"]
+             "io/pin_ctrl.v", "io/ser_engine.v", "mem/mem.v", "top.v"]
 SIM_TIMEOUT = 300
 FORMAL_TIMEOUT = 1800
 DECL = re.compile(r"^\s*(wire|reg|logic|integer|localparam|parameter|genvar)\b")
