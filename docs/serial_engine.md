@@ -145,6 +145,9 @@ it and the sticky `overrun` bit is set.
 Bits 2-4 are sticky: set by the event, cleared by command 15 bit 0 or
 when the next received packet starts (a transmitted packet leaves them).
 
+After reset no byte is waiting, no end of packet is pending, status bits
+0-5 read 0 and the CRC register reads 0.
+
 After a received packet, the CRC register holds the CRC over every data
 bit of bytes `crc_start` onward up to the end, the CRC field included.
 For USB CRC16, where the EOP follows the CRC directly, that is the

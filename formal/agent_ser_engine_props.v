@@ -518,6 +518,12 @@ module ser_engine_props (
               g_icnt == {12'd0, crc_left} * {5'd0, g_P} + {5'd0, g_P - 12'd1 - tmr});
     cover (ok && st == S_WAIT && !g_wait); // [deep]
     if (ok && st == S_WAIT && !g_wait) assert (!wait_signal);
+    // R: the reset state docs/serial_engine.md states ("After reset no byte
+    // is waiting, no end of packet is pending, status bits 0-5 read 0 and
+    // the CRC register reads 0"; engine off, pins released)
+    // (parent edit 2026-11-23: census reset-value survivors)
+    if (!rst_n) assert (st == S_IDLE && !rx_avail && !rx_end && !tx_full && !overrun &&
+                        drv_oe == 2'b00 && crc == 16'd0);
   end
 
 endmodule

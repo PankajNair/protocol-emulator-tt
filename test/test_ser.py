@@ -281,6 +281,35 @@ async def test_ser_tx_back_to_back_stx(dut):
 
 
 @cocotb.test()
+async def test_ser_reset_state(dut):
+    """After reset, before any configuration or packet: status bits 0-5
+    and both CRC bytes read 0, and SRX finds nothing waiting (times out,
+    flag 1, Rd unchanged) -- docs/serial_engine.md, Status and CRC."""
+    src = """
+        SRD  R0, 0
+        CALL putb
+        SRD  R0, 1
+        CALL putb
+        SRD  R0, 2
+        CALL putb
+        LDI  R0, 0x5A
+        SRX  R0, 608
+        BNE  bad
+        CALL putb
+done:   JMP  done
+bad:    LDI  R0, 0xBB
+        CALL putb
+        JMP  done
+""" + HANDSHAKE
+    bus = await boot(dut, src)
+    st = await bus.recv()
+    assert st & 0x3F == 0, f"status after reset {st:#010b}"
+    assert await bus.recv() == 0, "CRC low byte after reset"
+    assert await bus.recv() == 0, "CRC high byte after reset"
+    assert await bus.recv() == 0x5A, "SRX after reset: want a timeout with Rd unchanged"
+
+
+@cocotb.test()
 async def test_ser_tx_can_style(dut):
     """CAN-style settings (NRZ, idle 1, stuff after 5, CRC-15 0x4599 from
     byte 0, not inverted, single-ended on pin 0, 20-clock bits): the line
