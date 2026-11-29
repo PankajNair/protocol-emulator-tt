@@ -310,6 +310,81 @@ bad:    LDI  R0, 0xBB
 
 
 @cocotb.test()
+async def test_ser_sticky_bits_cleared(dut):
+    """Status bits 2-4 (docs/serial_engine.md, Status and CRC) are cleared
+    by the next received packet's start and by command 15 bit 0, which
+    also drops a pending end but keeps a waiting byte; command 15 bit 1
+    (abandon) drops a waiting byte."""
+    src = cfg_asm(USB_CFG) + """
+        CALL getb               ; packet 1 (stuff error) is over
+        SRD  R0, 0
+        CALL putb
+        CALL getb               ; packet 2 (ACK) is over
+        SRD  R0, 0
+        CALL putb
+        CALL getb               ; packet 3 (stuff error) is over
+        SRD  R0, 0
+        CALL putb
+        LDI  R0, 1
+        SCFG R0, 15             ; clear
+        SRD  R0, 0
+        CALL putb
+        SRX  R0                 ; the byte still waiting
+        CALL putb
+        LDI  R0, 0x5A
+        SRX  R0, 608            ; the end was dropped: a timeout
+        CALL putb
+        CALL getb               ; packet 4 (ACK) is over
+        LDI  R0, 1
+        SCFG R0, 15
+        SRD  R0, 0
+        CALL putb
+        CALL getb               ; packet 5 is under way, a byte waiting
+        LDI  R0, 2
+        SCFG R0, 15             ; abandon
+        SRD  R0, 0
+        CALL putb
+done:   JMP  done
+""" + HANDSHAKE
+    bus = await boot(dut, src)
+    await ClockCycles(dut.clk, 200)
+    enc = U.encode(U.data_packet("DATA0", bytes([0x00, 0x00])))
+    bad = enc[:12] + [enc[11]] * 8 + enc[12:]     # 8 bit times without a change
+    ack = U.encode(U.handshake("ACK"))
+
+    async def packet(sym):
+        await bus.drive(sym)
+        await ClockCycles(dut.clk, 10 * P_USB)
+        await bus.send(0)
+
+    await packet(bad)
+    s1 = await bus.recv()
+    assert s1 & 0b01100 == 0b01000, f"after a stuff error {s1:#010b}"
+    await packet(ack)
+    s2 = await bus.recv()
+    assert s2 & 0b01100 == 0b00100, f"next packet's start keeps the stuff error: {s2:#010b}"
+    await packet(bad)
+    s3 = await bus.recv()
+    assert s3 & 0b11100 == 0b11000, f"next packet's start keeps the SE0 end: {s3:#010b}"
+    s4 = await bus.recv()
+    assert s4 & 0b11101 == 0b00001, f"after command 15 bit 0 {s4:#010b}: sticky bits set or byte lost"
+    await bus.recv()                              # packet 3's newest byte
+    t0 = bus.t
+    assert await bus.recv() == 0x5A
+    assert bus.t - t0 >= 608, f"SRX returned after {bus.t - t0} cycles: the end was not dropped"
+    await packet(ack)
+    s5 = await bus.recv()
+    assert s5 & 0b11100 == 0, f"command 15 bit 0 keeps the SE0 end: {s5:#010b}"
+    long = U.encode(U.data_packet("DATA0", bytes(range(1, 9))))
+    drv = cocotb.start_soon(bus.drive(long))
+    await ClockCycles(dut.clk, 20 * P_USB)
+    await bus.send(0)
+    s6 = await bus.recv()
+    assert s6 & 0b1 == 0, f"abandon keeps the waiting byte: {s6:#010b}"
+    await drv
+
+
+@cocotb.test()
 async def test_ser_tx_can_style(dut):
     """CAN-style settings (NRZ, idle 1, stuff after 5, CRC-15 0x4599 from
     byte 0, not inverted, single-ended on pin 0, 20-clock bits): the line

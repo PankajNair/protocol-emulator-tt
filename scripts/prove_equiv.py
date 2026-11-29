@@ -118,6 +118,33 @@ ALLOWED_DIFF = {
         f"(g_u_core_ir == m_u_core_ir) || (g_u_core_state != {S_EXECUTE}) || g_u_core_entering_execute"),
     ("cpu/core.v", 403): (["u_core.pending_lx_rd"],
         "(g_u_core_pending_lx_rd == m_u_core_pending_lx_rd) || !g_u_core_pending_lx_writeback"),
+    # serial engine reset values (E_IDLE 0, E_RX 1, E_TX 2, E_EOP 3,
+    # E_WAIT 4; wait_kind W_BITS 2). Leaving E_IDLE (into E_TX or E_RX)
+    # loads each of these before it is read
+    **{("io/ser_engine.v", n): ([f"u_ser.{r}"], f"(g_u_ser_{r} == m_u_ser_{r}) || g_u_ser_st == 3'd0")
+       for n, r in ((197, "tmr"), (199, "cnt"), (200, "run"), (201, "cur"), (202, "byte_idx"))},
+    # sh: E_TX loads it; E_RX starts at cnt 0 and shifts a bit in at the
+    # top per data sample, so after cnt samples the top cnt bits are new
+    # and the byte taken at cnt 7 ({bit, sh[7:1]}) is all new
+    ("io/ser_engine.v", 198): (["u_ser.sh"],
+        f"(g_u_ser_sh == m_u_ser_sh) || g_u_ser_st == 3'd0 || g_u_ser_st == 3'd4 || "
+        "(g_u_ser_st == 3'd1 && g_u_ser_cnt <= 4'd7 && "
+        "((g_u_ser_sh ^ m_u_ser_sh) & ~(8'hFF >> g_u_ser_cnt)) == 8'd0)"),
+    # crc_left: read in E_TX (loaded on entry) and in E_WAIT's W_BITS idle
+    # count (every entry with W_BITS zeroes it first)
+    ("io/ser_engine.v", 203): (["u_ser.crc_left"],
+        f"(g_u_ser_crc_left == m_u_ser_crc_left) || g_u_ser_st == 3'd0 || g_u_ser_st == 3'd1 || g_u_ser_st == 3'd3 || "
+        "(g_u_ser_st == 3'd4 && g_u_ser_wait_kind != 2'd2)"),
+    # eop_cnt: read only in E_EOP, which E_TX enters with eop_cnt 0
+    ("io/ser_engine.v", 204): (["u_ser.eop_cnt"], f"(g_u_ser_eop_cnt == m_u_ser_eop_cnt) || g_u_ser_st != 3'd3"),
+    # wait_signal: read only in E_WAIT; every entry sets it
+    ("io/ser_engine.v", 205): (["u_ser.wait_signal"], f"(g_u_ser_wait_signal == m_u_ser_wait_signal) || g_u_ser_st != 3'd4"),
+    # tx_hold: read only while tx_full_r, which STX sets together with it
+    ("io/ser_engine.v", 208): (["u_ser.tx_hold"], f"(g_u_ser_tx_hold == m_u_ser_tx_hold) || !g_u_ser_tx_full_r"),
+    # out: reaches the pins only while own; every own <= 1 also sets out
+    ("io/ser_engine.v", 211): (["u_ser.out"], f"(g_u_ser_out == m_u_ser_out) || !g_u_ser_own"),
+    # rx_byte_r: SRX writes it to Rd only while rx_avail_r, set with it
+    ("io/ser_engine.v", 212): (["u_ser.rx_byte_r"], f"(g_u_ser_rx_byte_r == m_u_ser_rx_byte_r) || !g_u_ser_rx_avail_r"),
 }
 
 
