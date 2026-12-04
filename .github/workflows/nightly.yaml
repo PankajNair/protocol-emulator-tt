@@ -24,6 +24,10 @@ jobs:
       # yosys, yosys-smtbmc and z3 for the formal and vacuity gates
       - name: Install OSS CAD Suite
         uses: YosysHQ/setup-oss-cad-suite@v3
+        with:
+          # authenticated release lookup: the anonymous API limit is shared
+          # per runner IP and made the nightly fail before any gate ran
+          github-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Setup python
         uses: actions/setup-python@v6
