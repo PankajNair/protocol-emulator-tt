@@ -144,6 +144,9 @@ ALLOWED_DIFF = {
     # out: reaches the pins only while own; every own <= 1 also sets out
     ("io/ser_engine.v", 211): (["u_ser.out"], f"(g_u_ser_out == m_u_ser_out) || !g_u_ser_own"),
     # rx_byte_r: SRX writes it to Rd only while rx_avail_r, set with it
+    # own <= 1 on a stuff bit: E_TX enters with run 0, and the first bit
+    # out sets own with run >= 1; own stays 1 until E_TX/E_EOP is left
+    ("io/ser_engine.v", 323): ([], "g_u_ser_st != 3'd2 || g_u_ser_own || g_u_ser_run == 4'd0"),
     ("io/ser_engine.v", 212): (["u_ser.rx_byte_r"], f"(g_u_ser_rx_byte_r == m_u_ser_rx_byte_r) || !g_u_ser_rx_avail_r"),
 }
 

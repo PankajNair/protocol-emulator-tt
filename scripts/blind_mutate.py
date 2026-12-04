@@ -219,6 +219,8 @@ EQUIVALENT = {
         "reset value; reaches the pins only while own is 1, which reset clears and E_TX sets together with out"),
     ("io/ser_engine.v", 212): ("rx_byte_r   <= 8'd0;",
         "reset value; SRX returns it only while rx_avail_r is 1, which reset clears and E_RX sets together with it"),
+    ("io/ser_engine.v", 323): ("own <= 1'b1;",
+        "a stuff bit needs run == K >= 1, so at least one bit has gone out of this packet, and that bit set own"),
 }
 LIT = re.compile(r"\b(\d+)'([bdh])([0-9a-fA-F_]+)\b")
 
