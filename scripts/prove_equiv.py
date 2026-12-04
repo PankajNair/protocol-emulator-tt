@@ -147,6 +147,15 @@ ALLOWED_DIFF = {
     # own <= 1 on a stuff bit: E_TX enters with run 0, and the first bit
     # out sets own with run >= 1; own stays 1 until E_TX/E_EOP is left
     ("io/ser_engine.v", 323): ([], "g_u_ser_st != 3'd2 || g_u_ser_own || g_u_ser_run == 4'd0"),
+    # own <= 1 at the start of EOP: own is 0 in E_TX only before the first
+    # bit goes out (run 0, cnt 8), and EOP needs cnt 0
+    ("io/ser_engine.v", 349): ([], "g_u_ser_st != 3'd2 || g_u_ser_own || (g_u_ser_run == 4'd0 && g_u_ser_cnt == 4'd8)"),
+    # fill bit of the transmit shift: in E_TX the cnt bits still to send
+    # (sh[cnt-1:0]) agree; in E_RX as for the reset value (198)
+    ("io/ser_engine.v", 340): (["u_ser.sh"],
+        "(g_u_ser_sh == m_u_ser_sh) || g_u_ser_st == 3'd0 || g_u_ser_st == 3'd3 || g_u_ser_st == 3'd4 || "
+        "(g_u_ser_st == 3'd1 && g_u_ser_cnt <= 4'd7 && ((g_u_ser_sh ^ m_u_ser_sh) & ~(8'hFF >> g_u_ser_cnt)) == 8'd0) || "
+        "(g_u_ser_st == 3'd2 && g_u_ser_cnt <= 4'd8 && ((g_u_ser_sh ^ m_u_ser_sh) & (8'hFF >> (4'd8 - g_u_ser_cnt))) == 8'd0)"),
     ("io/ser_engine.v", 212): (["u_ser.rx_byte_r"], f"(g_u_ser_rx_byte_r == m_u_ser_rx_byte_r) || !g_u_ser_rx_avail_r"),
 }
 

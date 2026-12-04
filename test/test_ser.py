@@ -274,10 +274,13 @@ async def test_ser_tx_back_to_back_stx(dut):
     pkt = bytes([U.PID["DATA1"]]) + payload
     body = "\n".join(f"LDI R{i}, {b}" for i, b in enumerate([U.SYNC, *pkt[:3]]))
     body += "\nSTX R0\nSTX R1\nSTX R2\nSTX R3"
+    body += "\nDELAY 3008\nSRD R0, 1\nCALL putb\nSRD R0, 2\nCALL putb"
     bus = await boot(dut, TX_USB.format(cfg=cfg_asm(USB_CFG), body=body))
     await ClockCycles(dut.clk, 80 * P_USB)
     sym = symbols_of(tx_bits(bus.trace, P_USB, pins=(0, 1)))
     assert sym == U.encode(U.data_packet("DATA1", payload)), sym
+    # docs: after a transmitted packet with crc_tx the CRC register reads 0
+    assert [await bus.recv() for _ in range(2)] == [0, 0], "CRC register after an appended CRC"
 
 
 @cocotb.test()
@@ -291,6 +294,10 @@ async def test_ser_reset_state(dut):
         SRD  R0, 1
         CALL putb
         SRD  R0, 2
+        CALL putb
+        SRD  R0, 3
+        CALL putb
+        SRD  R0, 14
         CALL putb
         LDI  R0, 0x5A
         SRX  R0, 608
@@ -306,6 +313,8 @@ bad:    LDI  R0, 0xBB
     assert st & 0x3F == 0, f"status after reset {st:#010b}"
     assert await bus.recv() == 0, "CRC low byte after reset"
     assert await bus.recv() == 0, "CRC high byte after reset"
+    assert await bus.recv() == 0, "SRD k=3 (docs: other k read 0)"
+    assert await bus.recv() == 0, "SRD k=14 (docs: other k read 0)"
     assert await bus.recv() == 0x5A, "SRX after reset: want a timeout with Rd unchanged"
 
 
@@ -382,6 +391,67 @@ done:   JMP  done
     s6 = await bus.recv()
     assert s6 & 0b1 == 0, f"abandon keeps the waiting byte: {s6:#010b}"
     await drv
+
+
+def drive_runs(trace, t0):
+    """(start, end) cycle spans in which the chip drives pin 0, from t0."""
+    runs, start = [], None
+    for i in range(t0, len(trace)):
+        if trace[i][0] and start is None:
+            start = i
+        elif not trace[i][0] and start is not None:
+            runs.append((start, i))
+            start = None
+    return runs
+
+
+@cocotb.test()
+async def test_ser_tx_after_cut_packet_is_free_at_once(dut):
+    """A cut receive packet (abandon, no se0) makes the engine wait K+1
+    idle bit times; a packet transmitted later must not inherit that
+    wait: docs/serial_engine.md says the engine is free right after a
+    transmitted packet's end (or its EOP in se0 mode), so a byte queued
+    during the CRC goes out as the next packet at once. Checked without
+    se0 and, after another cut packet, with se0 switched on."""
+    cfg = {0: 20, 1: 0, 2: 10, 3: 0, 5: (14 << 4) | 5, 6: 0x99, 7: 0x45, 8: 0x00,
+           4: 0b1011_1000}           # rx_en, crc_tx, rx_pin 1, idle 1
+    src = cfg_asm(cfg) + """
+        SRX  R0                 ; a byte of the host's frame
+        LDI  R0, 2
+        SCFG R0, 15             ; abandon: wait K+1 idle bits
+        CALL getb               ; the frame is over and the wait too
+        LDI  R1, 0x5A
+        STX  R1
+        DELAY 300               ; into the CRC
+        LDI  R1, 0xA5
+        STX  R1
+        SRX  R0                 ; second frame
+        LDI  R0, 2
+        SCFG R0, 15
+        CALL getb
+        LDI  R0, 0x67           ; nrzi, diff, se0, crc_tx, crc_inv; rx off
+        SCFG R0, 4
+        LDI  R1, 0x5A
+        STX  R1
+        DELAY 300
+        LDI  R1, 0xA5
+        STX  R1
+done:   JMP  done
+""" + HANDSHAKE
+    bus = await boot(dut, src, idle=(1, 1))
+    data = [0x00, 0xF0, 0xAA, 0x3C]
+    line = can_stuff([(b >> i) & 1 for b in data for i in range(8)])
+    for phase in ("no se0", "se0"):
+        await ClockCycles(dut.clk, 200)
+        await bus.drive_levels(line, 20, pin=1)
+        await ClockCycles(dut.clk, 300)
+        t0 = bus.t
+        await bus.send(0)
+        await ClockCycles(dut.clk, 1800)
+        runs = drive_runs(bus.trace, t0)
+        assert len(runs) == 2, f"{phase}: drive spans {runs}"
+        gap = runs[1][0] - runs[0][1]
+        assert gap < 20, f"{phase}: next packet {gap} clocks after the last one ended"
 
 
 @cocotb.test()

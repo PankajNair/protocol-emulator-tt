@@ -158,6 +158,9 @@ until the stuff error that ends the packet, so firmware there reads the
 CRC itself instead. A `crc_start` past the end of the packet leaves the
 CRC at its starting value.
 
+After a transmitted packet with `crc_tx` set, the CRC register reads 0:
+the CRC has been shifted out onto the line.
+
 ## Settings for USB low-speed (50 MHz clock)
 
 | Setting | Value | Why |

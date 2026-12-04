@@ -219,6 +219,11 @@ EQUIVALENT = {
         "reset value; reaches the pins only while own is 1, which reset clears and E_TX sets together with out"),
     ("io/ser_engine.v", 212): ("rx_byte_r   <= 8'd0;",
         "reset value; SRX returns it only while rx_avail_r is 1, which reset clears and E_RX sets together with it"),
+    ("io/ser_engine.v", 340): ("sh  <= {1'b0, sh[7:1]};",
+        "fill bit of the transmit shift: cnt counts the bits left, and the fill reaches sh[0] only after "
+        "they are sent (then the CRC or the next byte, which reloads sh, follows)"),
+    ("io/ser_engine.v", 349): ("own     <= 1'b1;",
+        "start of EOP: at least one data bit of the packet has gone out and set own, which stays 1 in E_TX"),
     ("io/ser_engine.v", 323): ("own <= 1'b1;",
         "a stuff bit needs run == K >= 1, so at least one bit has gone out of this packet, and that bit set own"),
 }
