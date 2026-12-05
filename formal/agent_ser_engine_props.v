@@ -524,6 +524,8 @@ module ser_engine_props (
     // (parent edit 2026-11-23: census reset-value survivors)
     if (!rst_n) assert (st == S_IDLE && !rx_avail && !rx_end && !tx_full && !overrun &&
                         drv_oe == 2'b00 && crc == 16'd0);
+    // and as SRD reads it: status bits 0-5, the CRC bytes and other k all 0
+    if (!rst_n) assert (cfg_addr == 4'd0 ? rd_data[5:0] == 6'd0 : rd_data == 8'd0);
   end
 
 endmodule

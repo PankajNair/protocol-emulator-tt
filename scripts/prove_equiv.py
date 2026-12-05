@@ -133,8 +133,10 @@ ALLOWED_DIFF = {
     # crc_left: read in E_TX (loaded on entry) and in E_WAIT's W_BITS idle
     # count (every entry with W_BITS zeroes it first)
     ("io/ser_engine.v", 203): (["u_ser.crc_left"],
-        f"(g_u_ser_crc_left == m_u_ser_crc_left) || g_u_ser_st == 3'd0 || g_u_ser_st == 3'd1 || g_u_ser_st == 3'd3 || "
-        "(g_u_ser_st == 3'd4 && g_u_ser_wait_kind != 2'd2)"),
+        f"((g_u_ser_crc_left == m_u_ser_crc_left) || g_u_ser_st == 3'd0 || g_u_ser_st == 3'd1 || g_u_ser_st == 3'd3 || "
+        "(g_u_ser_st == 3'd4 && (g_u_ser_wait_kind == 2'd0 || g_u_ser_wait_kind == 2'd1))) && "
+        # design fact: wait_kind is never 3 (it would read crc_left like W_BITS)
+        "g_u_ser_wait_kind != 2'd3"),
     # eop_cnt: read only in E_EOP, which E_TX enters with eop_cnt 0
     ("io/ser_engine.v", 204): (["u_ser.eop_cnt"], f"(g_u_ser_eop_cnt == m_u_ser_eop_cnt) || g_u_ser_st != 3'd3"),
     # wait_signal: read only in E_WAIT; every entry sets it
@@ -153,9 +155,11 @@ ALLOWED_DIFF = {
     # fill bit of the transmit shift: in E_TX the cnt bits still to send
     # (sh[cnt-1:0]) agree; in E_RX as for the reset value (198)
     ("io/ser_engine.v", 340): (["u_ser.sh"],
+        # design fact: E_TX counts at most 8 bits left
+        "(g_u_ser_st != 3'd2 || g_u_ser_cnt <= 4'd8) && ("
         "(g_u_ser_sh == m_u_ser_sh) || g_u_ser_st == 3'd0 || g_u_ser_st == 3'd3 || g_u_ser_st == 3'd4 || "
         "(g_u_ser_st == 3'd1 && g_u_ser_cnt <= 4'd7 && ((g_u_ser_sh ^ m_u_ser_sh) & ~(8'hFF >> g_u_ser_cnt)) == 8'd0) || "
-        "(g_u_ser_st == 3'd2 && g_u_ser_cnt <= 4'd8 && ((g_u_ser_sh ^ m_u_ser_sh) & (8'hFF >> (4'd8 - g_u_ser_cnt))) == 8'd0)"),
+        "(g_u_ser_st == 3'd2 && g_u_ser_cnt <= 4'd8 && ((g_u_ser_sh ^ m_u_ser_sh) & (8'hFF >> (4'd8 - g_u_ser_cnt))) == 8'd0))"),
     ("io/ser_engine.v", 212): (["u_ser.rx_byte_r"], f"(g_u_ser_rx_byte_r == m_u_ser_rx_byte_r) || !g_u_ser_rx_avail_r"),
 }
 
