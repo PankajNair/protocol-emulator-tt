@@ -67,7 +67,7 @@ from triage_bench import copy_tree  # noqa: E402
 VENV_ACT = ROOT / ".venv" / "bin" / "activate"
 DEFAULT_OUT = ROOT / "blind_mutation_results.jsonl"
 SRC_FILES = ["cpu/core.v", "cpu/regfile.v", "cpu/isa_defs.v", "io/cycle_counter.v",
-             "io/pin_ctrl.v", "mem/mem.v", "top.v"]
+             "io/pin_ctrl.v", "io/ser_engine.v", "mem/mem.v", "top.v"]
 SIM_TIMEOUT = 300
 FORMAL_TIMEOUT = 1800
 DECL = re.compile(r"^\s*(wire|reg|logic|integer|localparam|parameter|genvar)\b")
@@ -174,27 +174,58 @@ OPS = [
 # exact text: if the RTL changes there, the entry stops matching and the
 # survivor is reported as unexplained again.
 EQUIVALENT = {
-    ("cpu/core.v", 210): ("reg_w_data = 8'd0;",
+    ("cpu/core.v", 233): ("reg_w_data = 8'd0;",
         "default write data of the regfile mux; every opcode that sets reg_w_en also sets reg_w_data"),
-    ("cpu/core.v", 292): ("mem_addr_c  = 10'd0;",
+    ("cpu/core.v", 323): ("mem_addr_c  = 10'd0;",
         "default SRAM address; the byte it reads lands in FETCH_LO, used there only for a pending "
         "LOAD/LOADX writeback, and those set their own address"),
-    ("cpu/core.v", 294): ("mem_wdata_c = 8'd0;", "default write data; only read when mem_we_c is 1, which sets it"),
-    ("cpu/core.v", 329): ("assign set_mode  = (state == S_LOAD) ? 2'd0 : w_rd;",
+    ("cpu/core.v", 325): ("mem_wdata_c = 8'd0;", "default write data; only read when mem_we_c is 1, which sets it"),
+    ("cpu/core.v", 360): ("assign set_mode  = (state == S_LOAD) ? 2'd0 : w_rd;",
         "LOAD-mode ack drives pin 5, whose oe/out are hardwired by role; mode[5] is never read"),
-    ("cpu/core.v", 350): ("ir                    <= 16'd0;",
+    ("cpu/core.v", 391): ("ir                    <= 16'd0;",
         "EXECUTE's first cycle decodes the live {mem_rdata, ir_lo} and latches ir; before that, ir only "
         "feeds logic gated on state == S_EXECUTE"),
-    ("cpu/core.v", 362): ("pending_lx_rd         <= 2'd0;",
+    ("cpu/core.v", 403): ("pending_lx_rd         <= 2'd0;",
         "only read while pending_lx_writeback is 1, which reset clears and LOAD/LOADX set together with it"),
-    ("cpu/core.v", 449): ("wire _unused = &{start_fall, illegal_op_flag, call_ret_misuse_flag, 1'b0};",
+    ("cpu/core.v", 491): ("wire _unused = &{start_fall, illegal_op_flag, call_ret_misuse_flag, 1'b0};",
         "lint tie-off with no reader"),
     ("cpu/isa_defs.v", 47): ("`define OP_NOP    5'd0", "macro referenced only in comments"),
-    ("cpu/isa_defs.v", 231): ("`define SHIFT_RIGHT  1'b1", "macro referenced only in comments (core.v tests SHIFT_LEFT)"),
-    ("cpu/isa_defs.v", 239): ("`define BITSEL_BIT0  1'b0", "macro referenced only in comments (core.v tests BITSEL_BIT7)"),
-    ("io/pin_ctrl.v", 202): ("assign uio_out[gi] = 1'b0;",
+    ("cpu/isa_defs.v", 247): ("`define SHIFT_RIGHT  1'b1", "macro referenced only in comments (core.v tests SHIFT_LEFT)"),
+    ("cpu/isa_defs.v", 255): ("`define BITSEL_BIT0  1'b0", "macro referenced only in comments (core.v tests BITSEL_BIT7)"),
+    ("io/pin_ctrl.v", 209): ("assign uio_out[gi] = 1'b0;",
         "HOST_GO pin's out value with uio_oe hardwired 0: never driven onto the pad"),
-    ("top.v", 98): ("wire _unused = &{ena, 1'b0};", "lint tie-off with no reader"),
+    ("top.v", 136): ("wire _unused = &{ena, 1'b0};", "lint tie-off with no reader"),
+    ("io/ser_engine.v", 197): ("tmr         <= 12'd0;",
+        "reset value; the engine leaves E_IDLE only into E_TX or E_RX, and both load it before it is read"),
+    ("io/ser_engine.v", 198): ("sh          <= 8'd0;",
+        "reset value; E_TX loads it from tx_hold and E_RX shifts 8 bits in before the byte is taken"),
+    ("io/ser_engine.v", 199): ("cnt         <= 4'd0;",
+        "reset value; the engine leaves E_IDLE only into E_TX or E_RX, and both load it before it is read"),
+    ("io/ser_engine.v", 200): ("run         <= 4'd0;",
+        "reset value; the engine leaves E_IDLE only into E_TX or E_RX, and both load it before it is read"),
+    ("io/ser_engine.v", 201): ("cur         <= 1'b0;",
+        "reset value; the engine leaves E_IDLE only into E_TX or E_RX, and both load it before it is read"),
+    ("io/ser_engine.v", 202): ("byte_idx    <= 4'd0;",
+        "reset value; the engine leaves E_IDLE only into E_TX or E_RX, and both load it before it is read"),
+    ("io/ser_engine.v", 203): ("crc_left    <= 5'd0;",
+        "reset value; read only in E_TX and E_WAIT, and every path into them loads it first"),
+    ("io/ser_engine.v", 204): ("eop_cnt     <= 2'd0;",
+        "reset value; read only in E_EOP, and E_TX sets it to 0 on the way in"),
+    ("io/ser_engine.v", 205): ("wait_signal <= 1'b0;",
+        "reset value; read only in E_WAIT, and every path into it sets it"),
+    ("io/ser_engine.v", 208): ("tx_hold     <= 8'd0;",
+        "reset value; read only when tx_full_r is 1, which reset clears and STX sets together with it"),
+    ("io/ser_engine.v", 211): ("out         <= 2'b00;",
+        "reset value; reaches the pins only while own is 1, which reset clears and E_TX sets together with out"),
+    ("io/ser_engine.v", 212): ("rx_byte_r   <= 8'd0;",
+        "reset value; SRX returns it only while rx_avail_r is 1, which reset clears and E_RX sets together with it"),
+    ("io/ser_engine.v", 340): ("sh  <= {1'b0, sh[7:1]};",
+        "fill bit of the transmit shift: cnt counts the bits left, and the fill reaches sh[0] only after "
+        "they are sent (then the CRC or the next byte, which reloads sh, follows)"),
+    ("io/ser_engine.v", 349): ("own     <= 1'b1;",
+        "start of EOP: at least one data bit of the packet has gone out and set own, which stays 1 in E_TX"),
+    ("io/ser_engine.v", 323): ("own <= 1'b1;",
+        "a stuff bit needs run == K >= 1, so at least one bit has gone out of this packet, and that bit set own"),
 }
 LIT = re.compile(r"\b(\d+)'([bdh])([0-9a-fA-F_]+)\b")
 

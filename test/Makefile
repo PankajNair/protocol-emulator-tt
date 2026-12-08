@@ -9,7 +9,7 @@ SRC_DIR = $(PWD)/../src
 # isa_defs.v first -- core.v/cycle_counter.v/pin_ctrl.v use its
 # `define`s via file-order visibility, not `include` (kept in sync
 # with info.yaml's source_files; see that file's comment for why).
-PROJECT_SOURCES = cpu/isa_defs.v cpu/core.v cpu/regfile.v io/cycle_counter.v io/pin_ctrl.v mem/mem.v top.v
+PROJECT_SOURCES = cpu/isa_defs.v cpu/core.v cpu/regfile.v io/cycle_counter.v io/pin_ctrl.v io/ser_engine.v mem/mem.v top.v
 
 ifneq ($(GATES),yes)
 
@@ -63,10 +63,10 @@ TOPLEVEL = tb
 endif
 
 # List test modules to run, separated by commas and without the .py suffix:
-# test: directed RTL tests; test_uart / test_ws2812 / test_spi_target / test_onewire / test_ps2_host / test_swd / test_jtag:
+# test: directed RTL tests; test_uart / test_ws2812 / test_spi_target / test_onewire / test_ps2_host / test_swd / test_jtag / test_ser / test_usb_kbd:
 # end-to-end protocol firmware on the RTL against independent models;
 # test_host_loader: the demo-board host library (firmware/host/) on the RTL
-COCOTB_TEST_MODULES = test,test_uart,test_ws2812,test_spi_target,test_onewire,test_ps2_host,test_swd,test_jtag,test_host_loader
+COCOTB_TEST_MODULES = test,test_uart,test_ws2812,test_spi_target,test_onewire,test_ps2_host,test_swd,test_jtag,test_ser,test_usb_kbd,test_host_loader
 
 # include cocotb's make rules to take care of the simulator setup
 include $(shell cocotb-config --makefiles)/Makefile.sim

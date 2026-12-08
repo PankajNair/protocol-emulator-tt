@@ -546,7 +546,7 @@ shadow of the driver state.
 
 | Gate | Pass criterion |
 |---|---|
-| `directed` | `make -C test -B`: all directed tests, the protocol firmware end to end (UART, WS2812, SPI target, 1-Wire, PS/2) and the host library pass (60) |
+| `directed` | `make -C test -B`: all directed tests, the protocol firmware end to end (UART, WS2812, SPI target, 1-Wire, PS/2, SWD, JTAG, USB keyboard, serial engine) and the host library pass (84) |
 | `slow_protocols` | `make -C test slow`: protocol tests too slow to rerun per mutant (NEC IR, one 68 ms frame; CAN transmit and receive, 50 kbit/s) |
 | `pytest` | golden-model self-check + assembler unit tests pass |
 | `board` | `make -C test board`: loopback, two-chip link, I2C, SPI pass |
@@ -1459,3 +1459,92 @@ aligning old and new core.v, not by hand. Re-run on the new RTL:
 | Spec suite pass 3 (section 21) | 75/75; on its own it kills mutation-gate entries #27-29 |
 | CMOS5L hardening | precheck, gate-level sim, LVS clean; 0 slew/cap violations |
 | Full mutation gate (29 entries) | runs in the nightly sign-off |
+
+## 24. Serial engine (2026-11 to 2026-12)
+
+`src/io/ser_engine.v` adds a bit-serial engine (`docs/serial_engine.md`)
+driven by four opcodes from the reserved range: `SCFG`, `STX`, `SRX`,
+`SRD` (21-24). It does the bit level of USB low-speed and CAN-style
+links: timing, NRZI, bit stuffing, a CRC, and end of packet. Every gate
+was extended to cover it:
+
+| Gate | What was added | Now |
+|---|---|---|
+| Directed | `test_ser.py` (engine against independent line models), `test_usb_kbd.py` (USB low-speed HID keyboard firmware against a host model) | 84/84 |
+| Spec-only suite | pass 4 and 4b, written from `serial_engine.md` alone | 107/107 |
+| Formal | `agent_ser_engine_props.v` (assertion-formal agent, ledger-accepted), plus a parent-added reset-state assert that covers SRD's view | 12/12 proven, 319/319 covers |
+| Mutation gate | #30-40: late stuff bit, inverted NRZI decode, no edge resync, CRC not inverted, short EOP, early end of packet, STX never blocks, SRX flag, pin override, overrun never flagged, cut packet ends at first idle | 40/40 killed |
+| RTL coverage | `ser_engine.v` included | line 255/258, toggle 2150/2172, 25 waived, 0 unwaived |
+| Hardening (CMOS5L) | `SCFG` writes registered (act one clock later) to close slow-corner timing | setup slack: slow +1.43 ns, typ +8.42, fast +12.50; hold +0.107; 2988 cells; 0 slew/cap/antenna |
+
+**Blind census with the engine (2026-12).** `ser_engine.v` joined the
+census: 1017 mutants, 1013 that compile.
+
+| | kills |
+|---|---|
+| live mutants | 1013 |
+| simulation | 818 (80.8%) |
+| formal alone | 784 (77.4%) |
+| tie-off check | 15 |
+| any gate | 952 (94.0%) |
+| survivors, all equivalent | 61, all proven (61/61; controls 4/4 refuted) |
+| **score excluding equivalent mutants** | **952/952 (100%)** |
+
+`ser_engine.v` alone: 495 live, 367 killed by simulation, 366 by formal,
+458 by either, and 37 equivalent. The equivalent ones are reset values of
+registers that are rewritten before they are read (`tmr`, `sh`, `cnt`,
+`run`, `cur`, `byte_idx`, `crc_left`, `eop_cnt`, `tx_hold`, `out`,
+`rx_byte_r`, ...) and two `own <= 1` writes that are already 1 by then.
+Each needed `ALLOWED_DIFF` invariants in `prove_equiv.py`, asserted and
+proven, not assumed. Two needed tightening after the first proof failed
+the induction step:
+- `crc_left` may differ only where it is dead: idle, receive and end of
+  packet, or a wait of kind `W_NOW`/`W_SE0`;
+- the shift register's fill bit during transmit needs the bound
+  `cnt <= 8` before its "only the bits already shifted out differ"
+  invariant is inductive.
+
+The engine also broke an older proof. `core.v:391` (the `ir` reset
+value) stopped proving once `SCFG` writes were registered: the engine
+latches `ser_k` and the write data every clock, decoded from `ir`, even
+with no `SCFG` committing. Those two registers may now differ too,
+provided they match whenever the write strobe `wr_q` is set, which is
+the only time they are read.
+
+Four older formal-only explanations (`prove_equiv.py --formal-only`)
+broke the same way and were fixed the same way:
+- `core.v:392` (`entering_execute` not reset): the same two SCFG write
+  registers;
+- `cycle_counter.v:88`, `:90` (the counter's reset and load values): the
+  "counter is read" condition lacked `SRX`, which shares the counter for
+  its timeout;
+- `pin_ctrl.v:107`, `:108` (the uio synchronizer's reset values): the
+  engine's `rx_last` samples pin 0 every clock, one cycle behind the
+  synchronizer, so it may differ for one cycle more. The engine is off
+  until an `SCFG`, which LOAD cannot run.
+
+**Gaps the census found, each closed by a test, a spec sentence or a
+formal assert before it was counted:**
+- `STX` pending detection did not check the opcode (back-to-back `STX`
+  test);
+- the SRX timeout had no upper bound in any test;
+- the engine's reset state was unspecified and untested (spec sentence,
+  `test_ser_reset_state`, formal assert, including what `SRD` reads);
+- sticky status bits cleared by command 15 and by a new packet start,
+  and abandon dropping a waiting byte (`test_ser_sticky_bits_cleared`);
+- the CRC register reads 0 after a transmit with the CRC appended (spec
+  sentence and test);
+- `SRD` on an unused k returns 0;
+- a cut-short received packet must not leave its idle wait to the next
+  transmit (`test_ser_tx_after_cut_packet_is_free_at_once`, CAN and USB
+  settings).
+
+Mutant `ser_engine.v:215` (a deleted reset) survived simulation because
+the suite shares one simulation and an earlier test left the register
+at the value reset should give. The reset-state formal assert kills it.
+
+**Formal-only kills: 123** (31 outside the engine, as before: 30/30
+proven never to reach the pins, `pin_ctrl.v:138` stricter than spec,
+controls 8/8 rejected; 92 in `ser_engine.v`). The engine ones are mostly
+reset values and configuration bits that the directed tests always set
+the same way.

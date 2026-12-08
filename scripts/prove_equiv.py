@@ -65,6 +65,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -73,7 +74,7 @@ import blind_mutate  # noqa: E402
 
 TOP = "tt_um_pankajnair_protocol_emulator"
 PROOFS = ROOT / "formal" / "equiv_proofs.json"
-RTL = ["cpu/isa_defs.v", "cpu/regfile.v", "io/cycle_counter.v", "cpu/core.v", "io/pin_ctrl.v", "top.v"]
+RTL = ["cpu/isa_defs.v", "cpu/regfile.v", "io/cycle_counter.v", "cpu/core.v", "io/pin_ctrl.v", "io/ser_engine.v", "top.v"]
 PINS_OUT = ("uo_out", "uio_out", "uio_oe")
 MEM_BB = """(* blackbox *)
 module mem (input wire clk, input wire rst_n, input wire [9:0] addr, input wire we,
@@ -88,14 +89,14 @@ S_LOAD, S_FETCH_LO, S_EXECUTE = "2'd0", "2'd1", "2'd3"
 # register pair, asserted equal unless listed.
 CONTROLS = [
     # (mutant id, what it exercises)
-    ("cpu/core.v:360:13977:CONST:\"8'd1\"", "uo_out compare at reset (killed by formal only)"),
-    ("io/pin_ctrl.v:204:8903:CONST:\"1'd0\"", "uio_oe compare (HOST_STATUS enable)"),
-    ("cpu/core.v:432:16548:REL:'!='", "a program executing from the shared SRAM (OUT taken for every other opcode)"),
-    ("cpu/core.v:310:11975:DEL:';'", "write compare (STORE data; killed by simulation only)"),
+    ("cpu/core.v:401:15861:CONST:\"8'd1\"", "uo_out compare at reset (killed by formal only)"),
+    ("io/pin_ctrl.v:211:9189:CONST:\"1'd0\"", "uio_oe compare (HOST_STATUS enable)"),
+    ("cpu/core.v:474:18484:REL:'!='", "a program executing from the shared SRAM (OUT taken for every other opcode)"),
+    ("cpu/core.v:341:13323:DEL:';'", "write compare (STORE data; killed by simulation only)"),
 ]
 
 ALLOWED_DIFF = {
-    ("cpu/core.v", 292): (["dr"],
+    ("cpu/core.v", 323): (["dr"],
         # the default address is issued only in EXECUTE for non-memory
         # opcodes; that byte is in dr on EXECUTE's later cycles (decode
         # uses ir then) and in FETCH_LO (used only by a pending LOAD/LOADX
@@ -113,11 +114,58 @@ ALLOWED_DIFF = {
         # clears entering_execute, so a halted core decodes ir (the HALT
         # word), never the live SRAM byte
         "(!g_u_core_halted || !g_u_core_entering_execute)"),
-    ("cpu/core.v", 350): (["u_core.ir"],
+    ("cpu/core.v", 391): (["u_core.ir", "u_ser.wr_addr_q", "u_ser.wr_data_q"],
         # ir is latched on EXECUTE's first cycle; until then nothing reads it
-        f"(g_u_core_ir == m_u_core_ir) || (g_u_core_state != {S_EXECUTE}) || g_u_core_entering_execute"),
-    ("cpu/core.v", 362): (["u_core.pending_lx_rd"],
+        f"((g_u_core_ir == m_u_core_ir) || (g_u_core_state != {S_EXECUTE}) || g_u_core_entering_execute) && "
+        # but ser_k and the SCFG data decode from it every cycle, and the
+        # engine registers them every clock; they are read only with wr_q
+        "(!g_u_ser_wr_q || (g_u_ser_wr_addr_q == m_u_ser_wr_addr_q && "
+        "g_u_ser_wr_data_q == m_u_ser_wr_data_q))"),
+    ("cpu/core.v", 403): (["u_core.pending_lx_rd"],
         "(g_u_core_pending_lx_rd == m_u_core_pending_lx_rd) || !g_u_core_pending_lx_writeback"),
+    # serial engine reset values (E_IDLE 0, E_RX 1, E_TX 2, E_EOP 3,
+    # E_WAIT 4; wait_kind W_BITS 2). Leaving E_IDLE (into E_TX or E_RX)
+    # loads each of these before it is read
+    **{("io/ser_engine.v", n): ([f"u_ser.{r}"], f"(g_u_ser_{r} == m_u_ser_{r}) || g_u_ser_st == 3'd0")
+       for n, r in ((197, "tmr"), (199, "cnt"), (200, "run"), (201, "cur"), (202, "byte_idx"))},
+    # sh: E_TX loads it; E_RX starts at cnt 0 and shifts a bit in at the
+    # top per data sample, so after cnt samples the top cnt bits are new
+    # and the byte taken at cnt 7 ({bit, sh[7:1]}) is all new
+    ("io/ser_engine.v", 198): (["u_ser.sh"],
+        f"(g_u_ser_sh == m_u_ser_sh) || g_u_ser_st == 3'd0 || g_u_ser_st == 3'd4 || "
+        "(g_u_ser_st == 3'd1 && g_u_ser_cnt <= 4'd7 && "
+        "((g_u_ser_sh ^ m_u_ser_sh) & ~(8'hFF >> g_u_ser_cnt)) == 8'd0)"),
+    # crc_left: read in E_TX (loaded on entry) and in E_WAIT's W_BITS idle
+    # count (every entry with W_BITS zeroes it first)
+    ("io/ser_engine.v", 203): (["u_ser.crc_left"],
+        f"((g_u_ser_crc_left == m_u_ser_crc_left) || g_u_ser_st == 3'd0 || g_u_ser_st == 3'd1 || g_u_ser_st == 3'd3 || "
+        "(g_u_ser_st == 3'd4 && (g_u_ser_wait_kind == 2'd0 || g_u_ser_wait_kind == 2'd1))) && "
+        # design fact: wait_kind is never 3 (it would read crc_left like W_BITS)
+        "g_u_ser_wait_kind != 2'd3"),
+    # eop_cnt: read only in E_EOP, which E_TX enters with eop_cnt 0
+    ("io/ser_engine.v", 204): (["u_ser.eop_cnt"], f"(g_u_ser_eop_cnt == m_u_ser_eop_cnt) || g_u_ser_st != 3'd3"),
+    # wait_signal: read only in E_WAIT; every entry sets it
+    ("io/ser_engine.v", 205): (["u_ser.wait_signal"], f"(g_u_ser_wait_signal == m_u_ser_wait_signal) || g_u_ser_st != 3'd4"),
+    # tx_hold: read only while tx_full_r, which STX sets together with it
+    ("io/ser_engine.v", 208): (["u_ser.tx_hold"], f"(g_u_ser_tx_hold == m_u_ser_tx_hold) || !g_u_ser_tx_full_r"),
+    # out: reaches the pins only while own; every own <= 1 also sets out
+    ("io/ser_engine.v", 211): (["u_ser.out"], f"(g_u_ser_out == m_u_ser_out) || !g_u_ser_own"),
+    # rx_byte_r: SRX writes it to Rd only while rx_avail_r, set with it
+    # own <= 1 on a stuff bit: E_TX enters with run 0, and the first bit
+    # out sets own with run >= 1; own stays 1 until E_TX/E_EOP is left
+    ("io/ser_engine.v", 323): ([], "g_u_ser_st != 3'd2 || g_u_ser_own || g_u_ser_run == 4'd0"),
+    # own <= 1 at the start of EOP: own is 0 in E_TX only before the first
+    # bit goes out (run 0, cnt 8), and EOP needs cnt 0
+    ("io/ser_engine.v", 349): ([], "g_u_ser_st != 3'd2 || g_u_ser_own || (g_u_ser_run == 4'd0 && g_u_ser_cnt == 4'd8)"),
+    # fill bit of the transmit shift: in E_TX the cnt bits still to send
+    # (sh[cnt-1:0]) agree; in E_RX as for the reset value (198)
+    ("io/ser_engine.v", 340): (["u_ser.sh"],
+        # design fact: E_TX counts at most 8 bits left
+        "(g_u_ser_st != 3'd2 || g_u_ser_cnt <= 4'd8) && ("
+        "(g_u_ser_sh == m_u_ser_sh) || g_u_ser_st == 3'd0 || g_u_ser_st == 3'd3 || g_u_ser_st == 3'd4 || "
+        "(g_u_ser_st == 3'd1 && g_u_ser_cnt <= 4'd7 && ((g_u_ser_sh ^ m_u_ser_sh) & ~(8'hFF >> g_u_ser_cnt)) == 8'd0) || "
+        "(g_u_ser_st == 3'd2 && g_u_ser_cnt <= 4'd8 && ((g_u_ser_sh ^ m_u_ser_sh) & (8'hFF >> (4'd8 - g_u_ser_cnt))) == 8'd0))"),
+    ("io/ser_engine.v", 212): (["u_ser.rx_byte_r"], f"(g_u_ser_rx_byte_r == m_u_ser_rx_byte_r) || !g_u_ser_rx_avail_r"),
 }
 
 
@@ -129,7 +177,7 @@ ALLOWED_DIFF = {
 # copy's flops (g_*), the mutant's (m_*) and `rcnt`, a ghost counter of
 # clock edges since reset was released (saturating at 3), all asserted.
 S_FETCH_HI = "2'd2"
-OP_SET, OP_OUTB, OP_DELAY, OP_WAIT, OP_LOAD, OP_LOADX = 5, 12, 9, 10, 14, 18
+OP_SET, OP_OUTB, OP_DELAY, OP_WAIT, OP_LOAD, OP_LOADX, OP_SRX = 5, 12, 9, 10, 14, 18, 23
 
 
 def _eq(n: str) -> str:
@@ -142,7 +190,9 @@ _OP = f"{_IR}[15:11]"
 # the cycle counter is read only on the EXECUTE cycles after a DELAY or
 # a timed WAIT loaded it (expired is combinational on the load cycle)
 _COUNT_READ = (f"({_ST} == {S_EXECUTE} && !{_EE} && ({_OP} == 5'd{OP_DELAY} || "
-               f"({_OP} == 5'd{OP_WAIT} && {_IR}[4:0] != 5'd0)))")
+               f"({_OP} == 5'd{OP_WAIT} && {_IR}[4:0] != 5'd0) || "
+               # SRX shares the counter for its timeout (mantissa ir[6:0])
+               f"({_OP} == 5'd{OP_SRX} && {_IR}[6:0] != 7'd0)))")
 _SYNC = [f"u_pin_ctrl.{n}" for n in ("ui_in_ff1", "ui_in_ff2", "uio_in_ff1", "uio_in_ff2")]
 # design facts out of reset: the cycle after release every flop holds its
 # reset value; one cycle later the uio synchronizer still reads 0, so no
@@ -182,22 +232,27 @@ def _setoutb_idempotent() -> str:
 
 FORMAL_ONLY = {
     # reset value of pc: LOAD never reads pc, and START's rise sets it to 0
-    ("cpu/core.v", 348): (["u_core.pc"], f"{_eq('u_core.pc')} || {_ST} == {S_LOAD}"),
+    ("cpu/core.v", 389): (["u_core.pc"], f"{_eq('u_core.pc')} || {_ST} == {S_LOAD}"),
     # START's rise no longer re-zeroes pc: it is still 0 from reset
-    ("cpu/core.v", 370): ([], f"{_ST} != {S_LOAD} || {_G('u_core.pc')} == 9'd0"),
+    ("cpu/core.v", 411): ([], f"{_ST} != {S_LOAD} || {_G('u_core.pc')} == 9'd0"),
     # reset value of ir_lo: overwritten by the first FETCH_HI before EXECUTE reads it
-    ("cpu/core.v", 349): (["u_core.ir_lo"], f"{_eq('u_core.ir_lo')} || {_ST} != {S_EXECUTE}"),
+    ("cpu/core.v", 390): (["u_core.ir_lo"], f"{_eq('u_core.ir_lo')} || {_ST} != {S_EXECUTE}"),
     # entering_execute not reset: a stale 1 before the first EXECUTE makes
     # decode see {mem_rdata, ir_lo}, which nothing outside EXECUTE commits;
     # its only side effect is a counter load, overwritten before it is read
-    ("cpu/core.v", 351): (["u_core.entering_execute", "u_core.u_cycle_counter.count"],
+    # (and the serial engine's SCFG write registers, sampled every clock
+    # but read only with wr_q)
+    ("cpu/core.v", 392): (["u_core.entering_execute", "u_core.u_cycle_counter.count",
+                           "u_ser.wr_addr_q", "u_ser.wr_data_q"],
         f"({_eq('u_core.entering_execute')} || {_ST} != {S_EXECUTE}) && "
-        f"({_eq('u_core.u_cycle_counter.count')} || !{_COUNT_READ})"),
+        f"({_eq('u_core.u_cycle_counter.count')} || !{_COUNT_READ}) && "
+        "(!g_u_ser_wr_q || (g_u_ser_wr_addr_q == m_u_ser_wr_addr_q && "
+        "g_u_ser_wr_data_q == m_u_ser_wr_data_q))"),
     # exec_commit outside EXECUTE: the SET/OUTB in ir is re-applied, a no-op
-    ("cpu/core.v", 178): ([], _setoutb_idempotent()),
+    ("cpu/core.v", 201): ([], _setoutb_idempotent()),
     # start_fall has no consumer (core.v marks it unused); it is not a flop,
     # so nothing may differ
-    ("io/pin_ctrl.v", 137): ([], "1'b1"),
+    ("io/pin_ctrl.v", 144): ([], "1'b1"),
     # count's reset value, and its load value when shifted == 0: the
     # instruction exits on the load cycle, and every later reader reloads first
     ("io/cycle_counter.v", 88): (["u_core.u_cycle_counter.count"],
@@ -206,21 +261,29 @@ FORMAL_ONLY = {
         f"{_eq('u_core.u_cycle_counter.count')} || !{_COUNT_READ}"),
     # synchronizer reset values: flushed by the inputs within 2 edges,
     # while the FSM is still in LOAD with no HOST_GO edge (RESET_FACTS)
-    ("io/pin_ctrl.v", 99): (["u_pin_ctrl.ui_in_ff1", "u_pin_ctrl.ui_in_ff2"],
+    ("io/pin_ctrl.v", 105): (["u_pin_ctrl.ui_in_ff1", "u_pin_ctrl.ui_in_ff2"],
         f"({_eq('u_pin_ctrl.ui_in_ff1')} || rcnt == 2'd0) && ({_eq('u_pin_ctrl.ui_in_ff2')} || rcnt <= 2'd1)"),
-    ("io/pin_ctrl.v", 100): (["u_pin_ctrl.ui_in_ff2"], f"{_eq('u_pin_ctrl.ui_in_ff2')} || rcnt == 2'd0"),
+    ("io/pin_ctrl.v", 106): (["u_pin_ctrl.ui_in_ff2"], f"{_eq('u_pin_ctrl.ui_in_ff2')} || rcnt == 2'd0"),
     # uio bit 0 only (the mutant resets to 8'd1): not START, not HOST_GO,
     # and pin_read in LOAD selects pin 5
-    ("io/pin_ctrl.v", 101): (["u_pin_ctrl.uio_in_ff1", "u_pin_ctrl.uio_in_ff2"],
+    # The serial engine's rx_last samples pin 0 every clock, one cycle
+    # behind uio_in_ff2; the engine is off (rx_en 0) until an SCFG, which
+    # LOAD can't run
+    ("io/pin_ctrl.v", 107): (["u_pin_ctrl.uio_in_ff1", "u_pin_ctrl.uio_in_ff2", "u_ser.rx_last"],
         f"({_eq('u_pin_ctrl.uio_in_ff1')} || (rcnt == 2'd0 && ((g_u_pin_ctrl_uio_in_ff1 ^ m_u_pin_ctrl_uio_in_ff1) & 8'hFE) == 8'd0)) && "
-        f"({_eq('u_pin_ctrl.uio_in_ff2')} || (rcnt <= 2'd1 && ((g_u_pin_ctrl_uio_in_ff2 ^ m_u_pin_ctrl_uio_in_ff2) & 8'hFE) == 8'd0))"),
-    ("io/pin_ctrl.v", 102): (["u_pin_ctrl.uio_in_ff2"],
-        f"{_eq('u_pin_ctrl.uio_in_ff2')} || (rcnt == 2'd0 && ((g_u_pin_ctrl_uio_in_ff2 ^ m_u_pin_ctrl_uio_in_ff2) & 8'hFE) == 8'd0)"),
+        f"({_eq('u_pin_ctrl.uio_in_ff2')} || (rcnt <= 2'd1 && ((g_u_pin_ctrl_uio_in_ff2 ^ m_u_pin_ctrl_uio_in_ff2) & 8'hFE) == 8'd0)) && "
+        f"({_eq('u_ser.rx_last')} || rcnt <= 2'd2)"),
+    ("io/pin_ctrl.v", 108): (["u_pin_ctrl.uio_in_ff2", "u_ser.rx_last"],
+        f"({_eq('u_pin_ctrl.uio_in_ff2')} || (rcnt == 2'd0 && ((g_u_pin_ctrl_uio_in_ff2 ^ m_u_pin_ctrl_uio_in_ff2) & 8'hFE) == 8'd0)) && "
+        f"({_eq('u_ser.rx_last')} || rcnt <= 2'd1)"),
     # edge-detector history reset values: with the synchronizer at 0 a
     # stale 1 can only fake a fall, and in LOAD with no ack pending
     # neither fall is consumed
-    ("io/pin_ctrl.v", 128): (["u_pin_ctrl.start_prev"], f"{_eq('u_pin_ctrl.start_prev')} || rcnt == 2'd0"),
-    ("io/pin_ctrl.v", 129): (["u_pin_ctrl.host_go_prev"], f"{_eq('u_pin_ctrl.host_go_prev')} || rcnt == 2'd0"),
+    ("io/pin_ctrl.v", 135): (["u_pin_ctrl.start_prev"], f"{_eq('u_pin_ctrl.start_prev')} || rcnt == 2'd0"),
+    ("io/pin_ctrl.v", 136): (["u_pin_ctrl.host_go_prev"], f"{_eq('u_pin_ctrl.host_go_prev')} || rcnt == 2'd0"),
+    # the recognized-opcode bound moved down by one: SRD (24) still
+    # executes, only the debug-only illegal_op_flag (no reader) differs
+    ("cpu/core.v", 159): (["u_core.illegal_op_flag"], "1'b1"),
 }
 
 # Negative control for FORMAL_ONLY: mutants with a real pin difference
@@ -229,16 +292,16 @@ FORMAL_ONLY = {
 # too permissive, so `--formal-only --controls` requires none PROVEN.
 FORMAL_ONLY_CONTROLS = [
     # (mutant id, FORMAL_ONLY key, or an explicit (allowed, invariant))
-    ("io/pin_ctrl.v:101:4474:CONST:\"8'd255\"", ("io/pin_ctrl.v", 101)),  # START/HOST_GO bits too
-    ("io/pin_ctrl.v:101:4460:DEL:';'", ("io/pin_ctrl.v", 101)),
-    ("io/pin_ctrl.v:102:4500:CONST:\"8'd255\"", ("io/pin_ctrl.v", 102)),
+    ("io/pin_ctrl.v:107:4719:CONST:\"8'd255\"", ("io/pin_ctrl.v", 107)),  # START/HOST_GO bits too
+    ("io/pin_ctrl.v:107:4705:DEL:';'", ("io/pin_ctrl.v", 107)),
+    ("io/pin_ctrl.v:108:4745:CONST:\"8'd255\"", ("io/pin_ctrl.v", 108)),
     ("io/cycle_counter.v:90:4344:ARITH:'+'", ("io/cycle_counter.v", 90)),  # count loaded wrong, then read
     ("io/cycle_counter.v:90:4346:CONST:\"24'd2\"", ("io/cycle_counter.v", 90)),
-    ("cpu/core.v:360:13977:CONST:\"8'd1\"",
+    ("cpu/core.v:401:15861:CONST:\"8'd1\"",
      (["u_core.uo_out_reg"], f"{_eq('u_core.uo_out_reg')} || rcnt == 2'd0")),  # reset value on the pins
-    ("cpu/core.v:361:13989:DEL:';'",
+    ("cpu/core.v:402:15873:DEL:';'",
      (["u_core.pending_lx_writeback"], f"{_eq('u_core.pending_lx_writeback')} || rcnt == 2'd0")),
-    ("io/pin_ctrl.v:138:5887:BIT:''", ([], "1'b1")),  # HOST_GO rise a cycle late
+    ("io/pin_ctrl.v:145:6173:BIT:''", ([], "1'b1")),  # HOST_GO rise a cycle late
 ]
 
 
@@ -428,6 +491,7 @@ def main() -> int:
     ap.add_argument("--keep", action="store_true", help="keep the work directory")
     ap.add_argument("--controls", action="store_true", help="negative control: CONTROLS must be refuted")
     ap.add_argument("--control-depth", type=int, default=12)
+    ap.add_argument("-j", "--jobs", type=int, default=1, help="mutants proved in parallel")
     ap.add_argument("--formal-only", action="store_true",
                     help="prove the formal-only kills in FORMAL_ONLY never reach the pins")
     a = ap.parse_args()
@@ -462,16 +526,23 @@ def main() -> int:
         gp = build_chip(ROOT / "src", "chip_gold", work / "gold.il")
         results = []
         recorded = {}
-        for mu in muts:
-            status, detail = prove(mu, work / "gold.il", gp, a.k, work, a.control_depth if a.controls else 0,
-                                   FORMAL_ONLY if a.formal_only else None)
-            results.append(status)
-            if not a.controls:
-                recorded[mu["id"]] = status
-                record(recorded, a.k)
-            print(f"{status:15s} {mu['file']}:{mu['line']:<4} {mu['group']:5s} {mu['desc']}", flush=True)
-            if detail:
-                print("    " + detail.replace("\n", "\n    "))
+
+        def one(mu):
+            return mu, prove(mu, work / "gold.il", gp, a.k, work, a.control_depth if a.controls else 0,
+                             FORMAL_ONLY if a.formal_only else None)
+
+        # each proof is its own yosys/z3 processes in its own directory, so
+        # threads only wait; results are recorded and printed as they finish
+        with ThreadPoolExecutor(max_workers=max(1, a.jobs)) as pool:
+            for mu, (status, detail) in pool.map(one, muts) if a.jobs <= 1 else \
+                    (f.result() for f in as_completed([pool.submit(one, mu) for mu in muts])):
+                results.append(status)
+                if not a.controls:
+                    recorded[mu["id"]] = status
+                    record(recorded, a.k)
+                print(f"{status:15s} {mu['file']}:{mu['line']:<4} {mu['group']:5s} {mu['desc']}", flush=True)
+                if detail:
+                    print("    " + detail.replace("\n", "\n    "), flush=True)
         n = sum(s == "PROVEN" for s in results)
         if a.controls:
             ref = sum(s == "REFUTED" for s in results)

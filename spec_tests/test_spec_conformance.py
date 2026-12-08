@@ -1,7 +1,7 @@
 """Black-box spec-conformance suite for protocol-emulator-tt.
 
-Written from docs/isa.md, docs/architecture.md, docs/protocol_timing.md and
-docs/info.md only, against tb.v's pins. Every expected value cites the spec
+Written from docs/isa.md, docs/architecture.md, docs/protocol_timing.md,
+docs/info.md and docs/serial_engine.md only, against tb.v's pins. Every expected value cites the spec
 sentence it comes from. `ASSUMPTION:` marks a reading the spec does not
 force; `AMBIGUOUS:` marks a place where the spec admits two readings (the
 test encodes the one judged intended).
@@ -1138,7 +1138,8 @@ async def test_halt_freezes_everything(dut):
 @cocotb.test()
 async def test_reserved_opcodes_execute_as_nop(dut):
     """isa.md: 'Reserved/unused opcode encodings execute as NOP'; opcode
-    table '21-31 reserved ... Executes as NOP'. Each reserved opcode (with
+    table '25-31 reserved ... Executes as NOP' (21-24 are the serial
+    engine's since 2026-11-04 and are tested below). Each reserved opcode (with
     all-ones and all-zeros operand bits) leaves R0-R3, the flag and the pins
     untouched, falls through to the next word and takes 3 cycles
     (architecture.md: NOP is 3 cycles). The sticky illegal-opcode flag is
@@ -1201,8 +1202,9 @@ def _uniform_cases():
         ("LOOP falls through", lambda a: a.ldi(1, 1), lambda a: a.loop(1, "far"), None),
         ("LOOP taken", lambda a: a.ldi(1, 2), lambda a: nopskip(a, lambda x: x.loop(1, "tgt")), None),
         ("DELAY 0", None, lambda a: a.delay(0, 0), None),
-        # isa.md: reserved range is now `21-31` (19 and 20 became XOR/ADD).
-        ("reserved 21", None, lambda a: a.raw(enc_0op(21, 0x7FF)), None),
+        # isa.md: reserved range is now `25-31` (parent edit 2026-11-04:
+        # 21-24 became the serial engine's opcodes).
+        ("reserved 25", None, lambda a: a.raw(enc_0op(25, 0x7FF)), None),
         # isa.md rows 19/20 are reg-reg ops; architecture.md: 'Uniform 3
         # cycles/instruction for everything -- ... register ops, all of it'.
         ("XOR", None, lambda a: a.xor(1, 2), None),
@@ -1210,6 +1212,15 @@ def _uniform_cases():
         ("ADD no carry", None, lambda a: a.add(1, 2), None),
         ("ADD carry", lambda a: (a.ldi(1, 0xFF), a.ldi(2, 0x01)), lambda a: a.add(1, 2), None),
         ("reserved 31", None, lambda a: a.raw(enc_0op(31, 0x123)), None),
+        # isa.md rows 21/24: SCFG and SRD do not block (only STX and SRX
+        # 'hold EXECUTE', architecture.md Serial engine), so 3 cycles.
+        # Engine registers are 0 here (engine off); SCFG writes 0 to the
+        # polynomial / an empty command, SRD reads status and CRC.
+        ("SCFG k=6", None, lambda a: a.scfg(1, 6), None),
+        ("SCFG cmd 0", None, lambda a: a.scfg(1, 15), None),
+        ("SRD status", None, lambda a: a.srd(1, 0), None),
+        ("SRD crc hi", None, lambda a: a.srd(1, 2), None),
+        ("SRD other k", None, lambda a: a.srd(1, 9), None),
     ]
     return [(n, p, m, 6) for (n, p, m, _t) in c]
 
@@ -2066,13 +2077,11 @@ async def test_xor_add_result_visible_to_next_instruction(dut):
 
 @cocotb.test()
 async def test_xor_add_reserved_field_ignored(dut):
-    """isa.md Reg-reg format: 'opcode(5) | Rd(2) | Rs(2) | reserved(7)' --
-    '7 bits still unused/reserved'.
-    AMBIGUOUS: the doc never says what nonzero reserved bits do for a
-    reg-reg op (ignored, like NOP's 'low 11 bits are don't-care', or an
-    illegal encoding). Tested reading: ignored -- XOR/ADD with reserved =
-    0x7F/0x55/0x2A give the same results and flag as with 0, and the pins
-    are untouched (an illegal encoding would 'execute as NOP')."""
+    """isa.md Reg-reg format: 'opcode(5) | Rd(2) | Rs(2) | reserved(7)';
+    'The low 7 bits are reserved and ignored on decode: any value executes
+    exactly like 0'. XOR/ADD with reserved = 0x7F/0x55/0x2A give the same
+    results and flag as with 0, and the pins are untouched. (Earlier passes
+    marked this AMBIGUOUS; the updated isa.md settles it.)"""
     chip = await new_chip(dut)
     a = Asm()
     a.ldi(0, 0xC3); a.ldi(1, 0x3C); a.ldi(2, 0x80)
@@ -2090,3 +2099,1407 @@ async def test_xor_add_reserved_field_ignored(dut):
     assert got == [0xFF, 0x11, 0x00, 0x21, 0x00, 0x31, 0x3F], f"{[hex(x) for x in got]}"
     for p in (0, 1, 2, 3, 7):
         assert chip.pin_hist(p, 1) == ["Z"], f"XOR/ADD with reserved bits touched uio[{p}]"
+
+
+# ===========================================================================
+# Serial engine: SCFG / STX / SRX / SRD (isa.md rows 21-24,
+# docs/serial_engine.md, added 2026-11-04)
+# ===========================================================================
+# Spec text these tests rely on (serial_engine.md unless noted):
+#  * Pins: 'The engine uses protocol pins 0 and 1 only.' Receive 'reads one
+#    pin (rx_pin: 0 or 1), synchronized by the same 2-flop path'; transmit
+#    'drives pin 0 with the line level. In diff mode it also drives pin 1
+#    with the opposite level ... While it transmits the engine owns the pins
+#    it drives: they are push-pull ... When the packet is over the pins go
+#    back to their sticky SET mode and value.'
+#  * The SCFG register table (k 0-8, command 15); 'Registers reset to 0'.
+#  * Bit stuffing in line levels; transmit end sequence; 'Every bit lasts
+#    exactly P clocks. Receive is off from the first transmitted bit until
+#    the line is idle again.'
+#  * Receive sampling, SRX outcomes and timeout encoding, SRD table.
+# The reference encoder/decoder is spec_helpers.ser_tx_bits/ser_rx_decode,
+# written from that text and self-tested (python3 spec_helpers.py).
+#
+# Harness conventions: pins 0/1 are left in input mode by the firmware unless
+# a test says otherwise, so the engine's drive is visible as Z -> driven ->
+# Z, and the harness can drive receive waveforms on them. Protocol pin 2
+# (MK) and 3 are firmware markers, pin 7 is a harness->firmware 'go' input.
+# Most firmware spins rather than HALTs after queueing bytes; HALT's effect
+# on the engine ('HALT stops the CPU, not the engine') has its own test.
+
+from spec_helpers import (SerCfg, USB_CFG, CAN_CFG, ser_tx_bits,  # noqa: E402
+                          ser_rx_decode, ser_rx_summary, bits_to_wave,
+                          rx_wave_robust, crc_of_data, crc_field_bits,
+                          usb_stuff_error_wave)
+
+MK = 2      # firmware marker pin
+MK2 = 3     # second marker pin
+GO7 = 7     # harness -> firmware 'go' pin
+J = (0, 1)  # USB idle (serial_engine.md: 'idle (J) is D+ low'; D- the opposite)
+K_ = (1, 0)
+
+
+def fw_ser_config(a, cfg):
+    """SCFG every register k = 0-8 (k = 4 last). Registers rotate R0..R3 as
+    the source (isa.md SCFG row: 'Rd is the *source*, as for STORE')."""
+    for i, (k, v) in enumerate(cfg.regs()):
+        r = i % 4
+        a.ldi(r, v)
+        a.scfg(r, k)
+
+
+def fw_store_flag(a, scratch, off):
+    """data[off] = flag (LDI/STORE do not touch it; BNE = cond 10)."""
+    s = a.fresh()
+    a.ldi(scratch, 0)
+    a.bne(s)
+    a.ldi(scratch, 1)
+    a.label(s)
+    a.store(scratch, off)
+
+
+def fw_report(a, n, base=0):
+    """Send data[base .. base+n-1] to the host, one OUT handshake each."""
+    a.ldi(1, base)
+    a.ldi(2, n)
+    a.ldi(3, 1)
+    t = a.fresh()
+    a.label(t)
+    a.loadx(0, 1)
+    fw_send(a, 0)
+    a.add(1, 3)
+    a.loop(2, t)
+
+
+def fw_rx_collect(a, nmax, base, cnt, done_hook=None):
+    """Unrolled SRX loop: data[base+i] = byte i until SRX returns flag 1
+    (isa.md SRX row: byte -> flag 0; end of packet or timeout -> flag 1);
+    data[cnt] = number of bytes. Uses R0, R1."""
+    done = a.fresh()
+    for i in range(nmax):
+        a.ldi(1, i)
+        a.srx(0)
+        a.beq(done)
+        a.store(0, base + i)
+    a.ldi(1, nmax)
+    a.label(done)
+    if done_hook:
+        done_hook(a)
+    a.store(1, cnt)
+
+
+def fw_drain(a):
+    """SRX until flag 1 (the end of the packet)."""
+    t = a.fresh()
+    a.label(t)
+    a.srx(0)
+    a.bne(t)
+
+
+def fw_spin(a):
+    t = a.fresh()
+    a.label(t)
+    a.jmp(t)
+
+
+def drive_trace(chip, b, c0, n):
+    """Per-cycle drive state of uio[b] for cycles c0 .. c0+n-1."""
+    segs = chip.pin_segments(b)
+    out, i, cur = [], 0, segs[0][1]
+    for c in range(c0, c0 + n):
+        while i < len(segs) and segs[i][0] <= c:
+            cur = segs[i][1]
+            i += 1
+        out.append(cur)
+    return out
+
+
+def expected_trace(bits, P, p1_when_undriven):
+    exp = []
+    for (p0, p1) in bits:
+        exp += [(str(p0), p1_when_undriven if p1 is None else str(p1))] * P
+    return exp
+
+
+async def tx_capture(chip, pre, n_cycles, timeout=6000):
+    """Wait for pins 0/1 to reach `pre` (their SET state), then for the
+    first change (the first transmitted bit); clock n_cycles more. Returns
+    the start cycle t0."""
+    st = lambda: (chip.drive(0), chip.drive(1))  # noqa: E731
+    await chip.wait_until(lambda: st() == pre, timeout, f"pins 0/1 at {pre}")
+    t0 = await chip.wait_until(lambda: st() != pre, timeout, "first transmitted bit")
+    await chip.clk(n_cycles)
+    return t0
+
+
+def tx_mismatch(chip, t0, exp, post, tail, P):
+    got = list(zip(drive_trace(chip, 0, t0, len(exp) + tail),
+                   drive_trace(chip, 1, t0, len(exp) + tail)))
+    full = exp + [post] * tail
+    for i, (g, e) in enumerate(zip(got, full)):
+        if g != e:
+            where = (f"bit {i // P} phase {i % P}" if i < len(exp)
+                     else f"{i - len(exp)} cycles after the last bit time")
+            return (f"(p0,p1) at t0+{i} ({where}): got {g}, spec {e}; "
+                    f"got around: {got[max(0, i - 3):i + 4]}")
+    return None
+
+
+async def play_wave(chip, wave):
+    """Drive pins 0/1 (outside world) one level pair per clock."""
+    prev = None
+    for lv in wave:
+        if lv != prev:
+            chip.set_ext(0, lv[0])
+            chip.set_ext(1, lv[1])
+            prev = lv
+        await chip.clk()
+
+
+def usb_packet_bytes(data):
+    """What the receiver should deliver for a good USB packet sent with the
+    doc's settings: every data byte, then the 16 CRC field bits as 2 bytes
+    ('Every 8 data bits make a byte')."""
+    f = crc_field_bits(USB_CFG, crc_of_data(USB_CFG, data))
+    return list(data) + [sum(f[i] << i for i in range(8)), sum(f[8 + i] << i for i in range(8))]
+
+
+# ----------------------------------------------------------------- transmit
+@cocotb.test()
+async def test_ser_tx_nrz_bit_period_exact(dut):
+    """serial_engine.md: STX 'Queues Rs for transmission, LSB first'; 'Every
+    bit lasts exactly P clocks'; P = k1[3:0]:k0 ('P = 2-4095'); 'Transmit
+    drives pin 0 with the line level' (pin 1 only 'In diff mode'); 'Then it
+    releases the pins' and they go back to their SET state (here input).
+    P = 2 (minimum; byte time 16 clocks, so STX must also keep up), 7, 261
+    (needs the high nibble) and 4095 (maximum). Back-to-back STXs make one
+    contiguous packet ('A packet starts when a byte is queued with the
+    engine idle, and ends when the engine runs out of bytes').
+    ASSUMPTION: with nrzi = 0 the line level is the data bit (1 = high)."""
+    chip = await new_chip(dut)
+    fails = []
+    for P, data in ((2, [0xA5, 0x0F, 0x3C]), (7, [0x96, 0x01]), (261, [0x5A]), (4095, [0xC9])):
+        cfg = SerCfg(P=P, S=P // 2)
+        a = Asm()
+        fw_ser_config(a, cfg)
+        for i, b in enumerate(data):
+            a.ldi(i % 4, b)
+            a.stx(i % 4)
+        fw_spin(a)
+        bits, _ = ser_tx_bits(cfg, data)
+        exp = expected_trace(bits, P, "Z")
+        await chip.run(a)
+        t0 = await tx_capture(chip, ("Z", "Z"), len(exp) + 100)
+        m = tx_mismatch(chip, t0, exp, ("Z", "Z"), 100, P)
+        if m:
+            fails.append((P, m))
+    assert not fails, f"NRZ transmit (P, first mismatch): {fails}"
+
+
+@cocotb.test()
+async def test_ser_tx_usb_waveform(dut):
+    """The doc's USB low-speed settings: NRZI ('data 0 = level change'),
+    diff (pin 1 'the opposite level (USB D+/D-)'), stuffing K = 7 ('a 0
+    after six 1s is K = 7 in line levels'), CRC16 poly 0x8005 from all ones
+    over bytes 2 onward ('USB: SYNC and PID excluded, crc_start = 2'), sent
+    'most significant first, each inverted if crc_inv, stuffed like data',
+    then '2 bit times of SE0 and 1 of idle', then the pins are released.
+    Payload with 0xFF/0x7F/0xFE forces stuff bits mid-packet. Exact, cycle
+    by cycle, against the reference encoder; P = 33."""
+    chip = await new_chip(dut)
+    data = [0x80, 0xC3, 0xFF, 0x00, 0xFE, 0x7F, 0x01]
+    bits, info = ser_tx_bits(USB_CFG, data)
+    assert info["stuff"] and not info["crc_tail_stuff"]
+    a = Asm()
+    fw_ser_config(a, USB_CFG)
+    for i, b in enumerate(data):
+        a.ldi(i % 4, b)
+        a.stx(i % 4)
+    fw_spin(a)
+    await chip.run(a, ext={1: 1})
+    exp = expected_trace(bits, 33, "Z")
+    t0 = await tx_capture(chip, ("Z", "Z"), len(exp) + 150)
+    m = tx_mismatch(chip, t0, exp, ("Z", "Z"), 150, 33)
+    assert m is None, f"USB transmit waveform: {m}"
+    # the end, spelled out: SE0, SE0, J, then released
+    tail = exp[-3 * 33:]
+    assert tail == [("0", "0")] * 66 + [("0", "1")] * 33
+
+
+@cocotb.test()
+async def test_ser_tx_stuff_bit_before_eop(dut):
+    """serial_engine.md end of packet: '1. a stuff bit, if the last bits
+    leave one due; ... 3. in se0 mode, 2 bit times of SE0 and 1 of idle'.
+    USB settings without CRC, bytes [0x80, 0xFC]: SYNC ends K K; 0xFC (LSB
+    first 0,0,1,1,1,1,1,1) gives J K then six 1s at K -- seven equal levels
+    on the last data bit, so a stuff bit (J) is due before SE0. Expected
+    D+ levels hand-derived: 10101011 01111111 0, then SE0 SE0 J."""
+    chip = await new_chip(dut)
+    cfg = USB_CFG.but(crc_tx=0)
+    a = Asm()
+    fw_ser_config(a, cfg)
+    a.ldi(0, 0x80); a.stx(0)
+    a.ldi(1, 0xFC); a.stx(1)
+    fw_spin(a)
+    dp = "10101011" + "01111111" + "0"
+    bits = [(int(c), 1 - int(c)) for c in dp] + [(0, 0), (0, 0), (0, 1)]
+    assert bits == ser_tx_bits(cfg, [0x80, 0xFC])[0]
+    exp = expected_trace(bits, 33, "Z")
+    await chip.run(a, ext={1: 1})
+    t0 = await tx_capture(chip, ("Z", "Z"), len(exp) + 100)
+    m = tx_mismatch(chip, t0, exp, ("Z", "Z"), 100, 33)
+    assert m is None, f"stuff bit before EOP: {m}"
+
+
+@cocotb.test()
+async def test_ser_tx_stuff_after_crc_before_eop(dut):
+    """serial_engine.md end of packet: '1. the CRC, if crc_tx ... stuffed
+    like data; 2. a stuff bit, if the last bits (data or CRC) leave one
+    due; 3. in se0 mode, 2 bit times of SE0 and 1 of idle'. Payload [0x80,
+    0xC3, 0x00, 0xB9] (found by search) makes the inverted CRC16 end with
+    seven equal levels, so a stuff bit comes between the CRC and the SE0.
+    (Pass 4 had this AMBIGUOUS; the updated list order settles it.)"""
+    chip = await new_chip(dut)
+    data = [0x80, 0xC3, 0x00, 0xB9]
+    bits, info = ser_tx_bits(USB_CFG, data)
+    assert info["crc_tail_stuff"]
+    a = Asm()
+    fw_ser_config(a, USB_CFG)
+    for i, b in enumerate(data):
+        a.ldi(i % 4, b)
+        a.stx(i % 4)
+    fw_spin(a)
+    await chip.run(a, ext={1: 1})
+    exp = expected_trace(bits, 33, "Z")
+    t0 = await tx_capture(chip, ("Z", "Z"), len(exp) + 100)
+    m = tx_mismatch(chip, t0, exp, ("Z", "Z"), 100, 33)
+    assert m is None, f"stuff after the CRC field: {m}"
+
+
+@cocotb.test()
+async def test_ser_tx_can_like_stuffing(dut):
+    """serial_engine.md: 'CAN's "the complement after five equal bits" is
+    K = 5'; stuffing 'in line levels'; a stuff bit 'carries no data and is
+    not in the CRC'. NRZ, idle 1, K = 5, CRC-15 (width field 14, poly
+    0x4599, start 0, init 0), no diff (pin 1 untouched), no SE0 (released
+    right after the CRC). The payload makes stuff bits that start the next
+    run (00000 s1 1111 -> s0) and long runs on both levels."""
+    chip = await new_chip(dut)
+    cfg = CAN_CFG
+    data = [0x00, 0xFF, 0x00, 0xE0, 0x01, 0xF8, 0x3F]
+    bits, info = ser_tx_bits(cfg, data)
+    assert len(info["stuff"]) >= 8 and not info["crc_tail_stuff"]
+    a = Asm()
+    fw_ser_config(a, cfg)
+    for i, b in enumerate(data):
+        a.ldi(i % 4, b)
+        a.stx(i % 4)
+    fw_spin(a)
+    await chip.run(a)
+    exp = expected_trace(bits, cfg.P, "Z")
+    t0 = await tx_capture(chip, ("Z", "Z"), len(exp) + 100)
+    m = tx_mismatch(chip, t0, exp, ("Z", "Z"), 100, cfg.P)
+    assert m is None, f"CAN-like transmit: {m}"
+
+
+@cocotb.test()
+async def test_ser_tx_crc_settings(dut):
+    """serial_engine.md k = 4 bits 5/6 (crc_tx, crc_inv), k = 5 bits 7:4
+    ('CRC width - 1 (width 1-16)'), k = 6/7 (polynomial), k = 8 (crc_start
+    0-15, crc_ones); 'The CRC covers the data bits of bytes crc_start
+    onward'. One packet per setting, exact waveform:
+    CRC-8 from byte 1; a 5-bit all-ones inverted CRC (USB CRC5 shape);
+    CRC-16/0x1021 with NRZI; width 1 (parity); crc_tx = 0 with a CRC set up
+    (nothing appended); and 'A crc_start past the end of the packet leaves
+    the CRC at its starting value' (all ones, inverted: 8 zeros)."""
+    chip = await new_chip(dut)
+    cases = [
+        ("crc8 from byte 1", SerCfg(P=5, S=2, crc_tx=1, width=8, poly=0x07, crc_start=1),
+         [0x81, 0x31, 0x32, 0x33]),
+        ("crc5 ones inv", SerCfg(P=4, S=2, crc_tx=1, crc_inv=1, width=5, poly=0x05, crc_ones=1),
+         [0x81, 0x5A]),
+        ("crc16 0x1021 nrzi", SerCfg(P=3, S=1, nrzi=1, crc_tx=1, width=16, poly=0x1021),
+         [0x02, 0x80, 0x55]),
+        ("width 1", SerCfg(P=3, S=1, crc_tx=1, width=1, poly=1), [0x07, 0x01]),
+        ("crc_tx off", SerCfg(P=3, S=1, crc_tx=0, crc_inv=1, width=8, poly=0x07), [0x5A]),
+        ("crc_start past end", SerCfg(P=3, S=1, crc_tx=1, crc_inv=1, crc_ones=1, width=8,
+                                      poly=0x07, crc_start=3), [0x11, 0x22]),
+    ]
+    fails = []
+    for name, cfg, data in cases:
+        bits, info = ser_tx_bits(cfg, data)
+        a = Asm()
+        fw_ser_config(a, cfg)
+        for i, b in enumerate(data):
+            a.ldi(i % 4, b)
+            a.stx(i % 4)
+        fw_spin(a)
+        await chip.run(a)
+        exp = expected_trace(bits, cfg.P, "Z")
+        t0 = await tx_capture(chip, ("Z", "Z"), len(exp) + 60)
+        m = tx_mismatch(chip, t0, exp, ("Z", "Z"), 60, cfg.P)
+        if m:
+            fails.append((name, hex(info["crc"]), m))
+    assert not fails, f"CRC settings (name, model CRC, mismatch): {fails}"
+
+
+@cocotb.test()
+async def test_ser_tx_owns_pins_then_restores_set_state(dut):
+    """serial_engine.md Pins: 'While it transmits the engine owns the pins
+    it drives: they are push-pull and follow the engine, whatever SET/OUTB
+    last did to them. When the packet is over the pins go back to their
+    sticky SET mode and value.' Pin 0 is SET push-pull 0, pin 1 open-drain
+    released (Z, pulled up). During the packet pin 1 is driven push-pull
+    (both levels, not released on 1). Mid-packet the firmware does SET p0
+    KEEP 1 and OUTB p1 <- 0: no effect while the engine owns the pins;
+    afterwards pin 0 drives 1 (push-pull) and pin 1 drives 0 (open-drain
+    low)."""
+    chip = await new_chip(dut)
+    cfg = USB_CFG.but(crc_tx=0)
+    data = [0x80, 0xD2, 0x5A]
+    a = Asm()
+    a.set(0, 0, PP)
+    a.set(1, 1, OD)
+    fw_ser_config(a, cfg)
+    for i, b in enumerate(data):
+        a.ldi(i % 4, b)
+        a.stx(i % 4)
+    a.delay(100)
+    a.set(0, 1, KEEP)
+    a.ldi(3, 0)
+    a.outb(3, 1, 0)
+    fw_spin(a)
+    bits, _ = ser_tx_bits(cfg, data)
+    exp = expected_trace(bits, 33, "Z")
+    await chip.run(a, ext={1: 1})
+    t0 = await tx_capture(chip, ("0", "Z"), len(exp) + 100)
+    m = tx_mismatch(chip, t0, exp, ("1", "0"), 100, 33)
+    assert m is None, f"pin ownership / restore: {m}"
+
+
+@cocotb.test()
+async def test_ser_stx_blocks_while_slot_full(dut):
+    """serial_engine.md STX: 'The engine holds one byte waiting plus the one
+    shifting out ... STX blocks while the waiting slot is full.' (isa.md
+    STX row: 'Blocks (like WAIT, holding EXECUTE)'.) NRZ, P = 33, no stuffing
+    or CRC: four STXs back to back. STX 1 and 2 do not wait a byte time;
+    STX 3 waits until byte 1 has gone (about 8P after the first bit); STX 4
+    waits exactly one more byte time (8P) after STX 3. The four bytes go
+    out as one contiguous 32-bit packet.
+    ASSUMPTION: the waiting slot frees at the same point of every byte, so
+    the STX3 -> STX4 unblock distance is exactly 8P; 'not a byte time' for
+    STX 1-2 is bounded as < 6 + P."""
+    chip = await new_chip(dut)
+    P = 33
+    cfg = SerCfg(P=P, S=16)
+    data = [0x35, 0xCA, 0x0F, 0xF1]
+    a = Asm()
+    a.set(MK, 0, PP)
+    a.set(MK2, 0, PP)
+    fw_ser_config(a, cfg)
+    for i, b in enumerate(data):
+        a.ldi(i, b)
+    a.set(MK2, 1, KEEP)
+    a.stx(0)
+    a.stx(1)
+    a.set(MK2, 0, KEEP)
+    a.stx(2)
+    a.set(MK, 1, KEEP)
+    a.stx(3)
+    a.set(MK, 0, KEEP)
+    fw_spin(a)
+    bits, _ = ser_tx_bits(cfg, data)
+    exp = expected_trace(bits, P, "Z")
+    await chip.run(a)
+    t0 = await tx_capture(chip, ("Z", "Z"), len(exp) + 100)
+    m = tx_mismatch(chip, t0, exp, ("Z", "Z"), 100, P)
+    assert m is None, f"4 queued bytes not one contiguous packet: {m}"
+    e2 = chip.pin_edges(MK2)
+    e1 = chip.pin_edges(MK)
+    r2 = [c for c, s in e2 if s == "1"][-1]
+    f2 = [c for c, s in e2 if s == "0" and c > r2][0]
+    assert f2 - r2 < 6 + P, f"STX 1-2 took {f2 - r2 - 3} cycles: the waiting slot was not free"
+    r1 = [c for c, s in e1 if s == "1"][-1]
+    f1 = [c for c, s in e1 if s == "0" and c > r1][0]
+    assert 6 * P <= r1 - t0 <= 8 * P + 12, \
+        f"STX 3 unblocked {r1 - t0} cycles after the first bit; spec: when byte 1 leaves (~{8 * P})"
+    assert f1 - r1 == 8 * P, f"STX 4 unblocked {f1 - r1} cycles after STX 3; spec one byte time {8 * P}"
+
+
+@cocotb.test()
+async def test_ser_tx_whole_byte_time_then_separate_packet(dut):
+    """serial_engine.md: 'firmware has a whole byte time to queue the next';
+    a packet 'ends when the engine runs out of bytes'. Byte 2 queued 6 bit
+    times after byte 1 still continues the same packet (16 contiguous
+    bits); byte 3, queued long after the first packet ended, starts a new
+    packet (pins released in between). NRZ, P = 33."""
+    chip = await new_chip(dut)
+    P = 33
+    cfg = SerCfg(P=P, S=16)
+    a = Asm()
+    fw_ser_config(a, cfg)
+    a.ldi(0, 0x69); a.ldi(1, 0x96); a.ldi(2, 0xB3)
+    a.stx(0)
+    a.delay(6 * P)
+    a.stx(1)
+    a.delay(42, 1)                    # 1344 clocks: packet 1 (528) is long over
+    a.stx(2)
+    fw_spin(a)
+    b1, _ = ser_tx_bits(cfg, [0x69, 0x96])
+    b2, _ = ser_tx_bits(cfg, [0xB3])
+    e1 = expected_trace(b1, P, "Z")
+    await chip.run(a)
+    t0 = await tx_capture(chip, ("Z", "Z"), len(e1) + 20)
+    m = tx_mismatch(chip, t0, e1, ("Z", "Z"), 20, P)
+    assert m is None, f"byte queued within a byte time did not continue the packet: {m}"
+    e2 = expected_trace(b2, P, "Z")
+    t1 = await tx_capture(chip, ("Z", "Z"), len(e2) + 50)
+    m = tx_mismatch(chip, t1, e2, ("Z", "Z"), 50, P)
+    assert m is None, f"second packet: {m}"
+
+
+@cocotb.test()
+async def test_ser_tx_run_starts_at_first_bit(dut):
+    """serial_engine.md Bit stuffing: 'A transmitted packet's run starts
+    with its first bit: the idle level before it doesn't count.' NRZ, idle
+    0, K = 3, byte 0x00 sent first: its first bit is at the idle level, and
+    the stuff bit comes after the 3rd 0 (counting the idle level would put
+    it after the 2nd). Expected levels, hand-derived: 000 s1 000 s1 00,
+    then 0xFF: 111 s0 111 s0 11."""
+    chip = await new_chip(dut)
+    cfg = SerCfg(P=6, S=3, K=3)
+    data = [0x00, 0xFF]
+    bits, _ = ser_tx_bits(cfg, data)
+    lv = "".join(str(x) for x, _ in bits)
+    assert lv == "000" + "1" + "000" + "1" + "00" + "111" + "0" + "111" + "0" + "11", lv
+    a = Asm()
+    fw_ser_config(a, cfg)
+    a.ldi(0, 0x00); a.stx(0)
+    a.ldi(1, 0xFF); a.stx(1)
+    fw_spin(a)
+    await chip.run(a)
+    exp = expected_trace(bits, cfg.P, "Z")
+    t0 = await tx_capture(chip, ("Z", "Z"), len(exp) + 60)
+    m = tx_mismatch(chip, t0, exp, ("Z", "Z"), 60, cfg.P)
+    assert m is None, f"stuffing run at packet start: {m}"
+
+
+@cocotb.test()
+async def test_ser_tx_byte_queued_during_crc_starts_new_packet(dut):
+    """serial_engine.md: a packet 'ends when the engine runs out of bytes:
+    then, in order, it sends 1. the CRC ...'; 'A byte queued after the
+    packet has ended starts a new packet.' NRZ, P = 33, CRC-8 appended.
+    Byte 1 is queued; byte 2 is queued about 11 bit times later, while the
+    CRC of packet 1 is going out. Expected: packet 1 = byte 1 + its CRC
+    (byte 2 is not added to it), then packet 2 = byte 2 + its own CRC, each
+    exact. Gap between them: not stated, any number of released cycles
+    (including none) is accepted."""
+    chip = await new_chip(dut)
+    P = 33
+    cfg = SerCfg(P=P, S=16, crc_tx=1, width=8, poly=0x07)
+    a = Asm()
+    fw_ser_config(a, cfg)
+    a.ldi(0, 0x3A); a.ldi(1, 0xC5)
+    a.stx(0)
+    a.delay(11 * P)
+    a.stx(1)
+    fw_spin(a)
+    b1, _ = ser_tx_bits(cfg, [0x3A])
+    b2, _ = ser_tx_bits(cfg, [0xC5])
+    e1, e2 = expected_trace(b1, P, "Z"), expected_trace(b2, P, "Z")
+    await chip.run(a)
+    t0 = await tx_capture(chip, ("Z", "Z"), len(e1) + len(e2) + 400)
+    n = len(e1) + len(e2) + 400
+    got = list(zip(drive_trace(chip, 0, t0, n), drive_trace(chip, 1, t0, n)))
+    assert got[:len(e1)] == e1, \
+        f"packet 1 (byte 1 + CRC) wrong; first diff at {next(i for i, (g, e) in enumerate(zip(got, e1)) if g != e)}"
+    i = len(e1)
+    while i < n and got[i] == ("Z", "Z"):
+        i += 1
+    assert i < 300 + len(e1), "byte queued during the CRC never went out"
+    seg = got[i:i + len(e2)]
+    assert seg == e2, f"packet 2 (byte 2 + its CRC) wrong, starting {i - len(e1)} cycles after packet 1"
+    assert got[i + len(e2)] == ("Z", "Z")
+
+
+@cocotb.test()
+async def test_ser_halt_does_not_stop_engine(dut):
+    """serial_engine.md: 'HALT stops the CPU, not the engine: a packet being
+    sent or received carries on.' Two bytes queued (one shifting, one
+    waiting), then HALT: the whole USB packet (both bytes, CRC16, SE0 SE0
+    J) still goes out exactly and the pins are released.
+    AMBIGUOUS: isa.md's HALT row still says 'All outputs (including uio_oe)
+    hold their last-driven state'; the newer serial_engine.md sentence is
+    followed (the engine's pins keep changing after HALT)."""
+    chip = await new_chip(dut)
+    data = [0x80, 0x4B]
+    bits, _ = ser_tx_bits(USB_CFG, data)
+    a = Asm()
+    fw_ser_config(a, USB_CFG)
+    a.ldi(0, data[0]); a.ldi(1, data[1])
+    a.stx(0)
+    a.stx(1)
+    a.halt()
+    await chip.run(a, ext={1: 1})
+    exp = expected_trace(bits, 33, "Z")
+    t0 = await tx_capture(chip, ("Z", "Z"), len(exp) + 100)
+    m = tx_mismatch(chip, t0, exp, ("Z", "Z"), 100, 33)
+    assert m is None, f"transmit after HALT: {m}"
+
+
+@cocotb.test()
+async def test_ser_sticky_bits_survive_transmit(dut):
+    """serial_engine.md: sticky bits 2-4 are 'cleared by command 15 bit 0 or
+    when the next received packet starts (a transmitted packet leaves
+    them)'. A received packet that overruns sets bits 2 and 4 (0x14 after
+    draining); a transmitted packet follows; afterwards status is still
+    0x14 (bit 5 busy back to 0)."""
+    chip = await new_chip(dut)
+    bits_a, _ = ser_tx_bits(USB_CFG, [0x80, 0xC3, 0x11, 0x22])
+    wa = bits_to_wave(bits_a, 33, tail=200, idle_pins=J)
+    a = Asm()
+    fw_ser_config(a, USB_CFG)
+    a.set(MK, 1, PP)
+    a.wait(GO7, 1)
+    fw_drain(a)
+    a.srd(2, 0); a.store(2, 0)
+    a.ldi(1, 0x80); a.stx(1)
+    a.ldi(1, 0xD2); a.stx(1)
+    a.delay(63, 1)                    # 2016 clocks: the packet is over
+    a.srd(2, 0); a.store(2, 1)
+    fw_report(a, 2)
+    a.halt()
+    await chip.run(a, data=[0] * 8, ext={1: 1})
+    await chip.wait_drive(MK, "1", 3000)
+    await chip.clk(30)
+    await play_wave(chip, wa)
+    chip.set_ext(GO7, 1)
+    got = await chip.host_read_n(2)
+    assert got == [0x14, 0x14], f"status before / after a transmit {[hex(x) for x in got]}, spec 0x14 0x14"
+
+
+# ------------------------------------------------------------------ receive
+def rx_collect_prog(cfg, nmax=12, extra=None):
+    """Configure; MK = 1 (ready); collect bytes until the end; data[0] =
+    count, [1] = status, [2]/[3] = CRC bits 7:0 / 15:8 (SRD k = 0/1/2),
+    [4..] = bytes; report 4 + nmax bytes."""
+    a = Asm()
+    fw_ser_config(a, cfg)
+    a.set(MK, 1, PP)
+    fw_rx_collect(a, nmax, 4, 0, done_hook=extra)
+    a.srd(2, 0); a.store(2, 1)
+    a.srd(2, 1); a.store(2, 2)
+    a.srd(2, 2); a.store(2, 3)
+    fw_report(a, 4 + nmax)
+    a.halt()
+    return a
+
+
+async def rx_run(chip, prog, wave, idle_ext, n):
+    await chip.run(prog, data=[0] * 32, ext={0: idle_ext[0], 1: idle_ext[1]})
+    await chip.wait_drive(MK, "1", 3000, "firmware ready marker")
+    await chip.clk(30)
+    t_play = chip.cycle
+    await play_wave(chip, wave)
+    return t_play, await chip.host_read_n(n, timeout=30000)
+
+
+@cocotb.test()
+async def test_ser_rx_usb_packet_and_crc_residual(dut):
+    """serial_engine.md Receive with the USB settings: a packet starts when
+    the receive pin 'leaves the idle level'; samples S after each edge, then
+    every P; stuff bits dropped; NRZI-decoded data bits 'shifted in LSB
+    first. Every 8 data bits make a byte' (so SYNC and the 2 CRC field
+    bytes are delivered too); SE0 ends the packet; the end is signalled once
+    the line is idle (J). SRX: byte -> flag 0, end -> flag 1. SRD: status
+    after the end = 0x04 ('2 last packet ended by SE0'; nothing waiting, not
+    in a packet, line J so bits 6/7 = 0); 'for USB CRC16 that is the
+    residual 0x800D when the packet is good' (SRD k = 1 -> 0x0D, k = 2 ->
+    0x80). Waveform from the reference encoder (stuff bits included)."""
+    chip = await new_chip(dut)
+    data = [0x80, 0xC3, 0xFF, 0xFF, 0x00, 0x7F, 0xFE, 0x01]
+    bits, info = ser_tx_bits(USB_CFG, data)
+    assert len(info["stuff"]) >= 3
+    wave = bits_to_wave(bits, 33, lead=0, tail=300, idle_pins=J)
+    exp_bytes = usb_packet_bytes(data)
+    summ, crcs = rx_wave_robust(USB_CFG, wave)
+    assert summ == [("byte", b) for b in exp_bytes] + [("end", "se0")] and crcs == [0x800D]
+    _t, got = await rx_run(chip, rx_collect_prog(USB_CFG), wave, J, 16)
+    n = len(exp_bytes)
+    assert got[0] == n, f"bytes before the end: {got[0]}, spec {n} ({got})"
+    assert got[4:4 + n] == exp_bytes, f"bytes {[hex(x) for x in got[4:4 + n]]} vs {[hex(x) for x in exp_bytes]}"
+    assert got[1] == 0x04, f"status after a good packet {got[1]:#04x}, spec 0x04"
+    assert (got[2], got[3]) == (0x0D, 0x80), f"CRC register {got[3]:02x}{got[2]:02x}, spec residual 800d"
+
+
+@cocotb.test()
+async def test_ser_rx_resyncs_to_other_bit_rates(dut):
+    """serial_engine.md: 'Every edge restarts the bit timer, and the line is
+    sampled S clocks after the last edge'; USB settings table: 'P 33 ...
+    1.5 Mbit/s is 33.3 clocks: 33 is 1.0% fast'. Packets sent at 33.333
+    (the real USB rate), 32 and 34 clocks a bit (about 3% either way) are
+    received exactly, residual 0x800D. (The expected result is checked in
+    the reference model to not depend on a +-2 cycle sample phase or a 1-4
+    cycle synchronizer.)"""
+    chip = await new_chip(dut)
+    data = [0x80, 0x4B, 0x3F, 0xFF, 0xA5]
+    bits, _ = ser_tx_bits(USB_CFG, data)
+    exp_bytes = usb_packet_bytes(data)
+    fails = []
+    for per in (33.333, 32.0, 34.0):
+        wave = bits_to_wave(bits, per, lead=0, tail=300, idle_pins=J)
+        assert rx_wave_robust(USB_CFG, wave)[0][-1] == ("end", "se0")
+        _t, got = await rx_run(chip, rx_collect_prog(USB_CFG, nmax=8), wave, J, 12)
+        n = len(exp_bytes)
+        if got[0] != n or got[4:4 + n] != exp_bytes or got[1] != 0x04 or got[2:4] != [0x0D, 0x80]:
+            fails.append((per, got))
+    assert not fails, f"(bit period, report [count, status, crc lo, crc hi, bytes...]): {fails}"
+
+
+@cocotb.test()
+async def test_ser_rx_stuff_error_end_waits_for_idle(dut):
+    """serial_engine.md: 'On receive, a stuff bit is dropped; if it is not a
+    level change, that is a stuff error and the packet ends.' 'after a
+    stuff error ... the rest of the packet is still on the line and the
+    idle level comes and goes inside it, so: in se0 mode the engine waits
+    for the packet's SE0 and then the idle level'. SYNC + PID, then 9 bit
+    times at K (seven equal levels, no stuff bit), then the rest of the
+    packet (J and K levels, no SE0), then SE0 SE0 J. Expected: the two
+    bytes before the error ('bits left over at the end are not delivered');
+    no byte from the rest of the packet (no new packet starts on its J->K
+    edges); the end (SRX flag 1, marker on pin 3) only after the final J.
+    SRD while the rest of the packet is on the line: bit 3 'stuff error'
+    set, bit 1 'in a received packet (until its end, before the wait for
+    idle)' clear, bit 0 clear. Final status 0x08 (see the ASSUMPTION in
+    test_ser_sticky_bits_cleared_when_next_packet_starts on bit 2)."""
+    chip = await new_chip(dut)
+    wave, t_rest, t_idle = usb_stuff_error_wave(lead=0)
+    summ, _ = rx_wave_robust(USB_CFG, wave)
+    assert summ == [("byte", 0x80), ("byte", 0xC3), ("end", "stuff")]
+    assert t_idle - t_rest > 1200
+    a = Asm()
+    fw_ser_config(a, USB_CFG)
+    a.set(MK, 1, PP)
+    a.srx(0); a.store(0, 4)
+    a.srx(0); a.store(0, 5)
+    a.delay(24, 1)                    # 768 clocks: inside the rest of the packet
+    a.srd(2, 0); a.store(2, 2)
+    a.ldi(1, 2)
+    a.srx(0)
+    a.set(MK2, 1, PP)                 # end (or a stray byte) arrived
+    fw_store_flag(a, 3, 0)
+    a.store(0, 1)
+    a.srd(2, 0); a.store(2, 3)
+    fw_report(a, 6)
+    a.halt()
+    t_play, got = await rx_run(chip, a, wave, J, 6)
+    assert got[4:6] == [0x80, 0xC3], f"bytes before the error {[hex(x) for x in got[4:6]]}"
+    assert got[0] == 1 and got[1] == 0xC3, \
+        f"third SRX (flag, Rd) = {got[0:2]}: spec end (1, Rd unchanged 0xC3), no byte from the rest"
+    assert got[2] & 0x0B == 0x08, \
+        f"status during the wait {got[2]:#04x}: spec bit 3 set, bits 0/1 clear"
+    assert got[3] == 0x08, f"status after a stuff error {got[3]:#04x}, spec 0x08"
+    rise = [c for c, s in chip.pin_edges(MK2) if s == "1"]
+    assert rise, "SRX never signalled the end"
+    assert rise[0] > t_play + t_idle, \
+        (f"end signalled at {rise[0] - t_play}, before the packet's SE0 + J (J at {t_idle}; "
+         f"rest of the packet from {t_rest})")
+    assert rise[0] < t_play + t_idle + 120, f"end signalled {rise[0] - t_play - t_idle} cycles after idle"
+
+
+@cocotb.test()
+async def test_ser_rx_stuff_error_nrz_waits_k_plus_1_idle_bits(dut):
+    """serial_engine.md, after a stuff error outside se0 mode: the engine
+    waits 'for K+1 bit times (1 if K = 0) at the idle level without a break,
+    longer than any level inside a stuffed packet', then signals the end.
+    NRZ, idle 1, K = 3, P = 40: start bit 0, a 1, then four 0s (the fourth
+    is the missing stuff bit: error). The rest of the packet has idle-level
+    runs of 3 bit times (120 clocks, less than K+1 = 4), which must not end
+    it, and 0 runs whose edges must not start a new packet; then the line
+    stays idle. The end comes at least 4 bit times after the final idle
+    level starts (bound: > 3 bit times, to allow for synchronizer and
+    counting phase) and no byte is delivered."""
+    chip = await new_chip(dut)
+    P = 40
+    cfg = SerCfg(P=P, S=20, idle=1, K=3, rx_en=1)
+    L_, H_ = (0, 1), (1, 1)
+    wave = ([L_] * P + [H_] * P + [L_] * (4 * P)
+            + [H_] * (3 * P) + [L_] * (2 * P) + [H_] * (3 * P) + [L_] * P
+            + [H_] * (3 * P) + [L_] * (3 * P))
+    t_final = len(wave)
+    wave += [H_] * (20 * P)
+    summ, _ = rx_wave_robust(cfg, wave)
+    assert summ == [("end", "stuff")]
+    a = Asm()
+    fw_ser_config(a, cfg)
+    a.set(MK, 1, PP)
+    a.ldi(0, 0x5C)
+    a.srx(0)
+    a.set(MK2, 1, PP)
+    fw_store_flag(a, 3, 0)
+    a.store(0, 1)
+    a.srd(2, 0); a.store(2, 2)
+    fw_report(a, 3)
+    a.halt()
+    t_play, got = await rx_run(chip, a, wave, H_, 3)
+    assert got[0:2] == [1, 0x5C], f"SRX (flag, Rd) = {got[0:2]}, spec end (1, unchanged)"
+    assert got[2] == 0x88, f"status {got[2]:#04x}, spec 0x88 (stuff error; pin 0 high)"
+    rise = [c for c, s in chip.pin_edges(MK2) if s == "1"]
+    assert rise, "end never signalled"
+    d = rise[0] - (t_play + t_final)
+    assert d > 3 * P, f"end signalled {d} clocks into the final idle run; spec after K+1 = 4 bit times"
+    assert d < 4 * P + 60, f"end signalled {d} clocks into the final idle run (4 bit times = {4 * P})"
+
+
+@cocotb.test()
+async def test_ser_rx_can_like_on_pin1_crc15_residual(dut):
+    """serial_engine.md: 'rx_pin: receive from pin 0 or pin 1'; CAN-style
+    stuffing K = 5 (NRZ); 'for CAN CRC-15, 0' residual. Receive on pin 1,
+    idle level 0, while pin 0 toggles (it must be ignored: no se0 mode).
+    After the CRC field the line returns to 0: five equal levels and then
+    no stuff bit is a stuff error, which ends the packet; the line stays
+    at the idle level, so after 'K+1 bit times ... at the idle level' the
+    end is signalled. Status 0x08. The CRC register holds 'the CRC over
+    every data bit of bytes crc_start onward up to the end, the CRC field
+    included': the data bits received after the CRC field here are zeros,
+    which keep a zero CRC at 0, so it reads 0 (the doc notes a real CAN
+    frame's recessive tail would not)."""
+    chip = await new_chip(dut)
+    cfg = CAN_CFG.but(idle=0, rx_pin=1, rx_en=1)
+    data = [0x35, 0x00, 0xFF, 0x80]
+    bits, _ = ser_tx_bits(cfg, data)
+    lv = [p0 for p0, _ in bits]
+    wave = []
+    for i, l in enumerate(lv):
+        for j in range(cfg.P):
+            wave.append((((i * cfg.P + j) // 7) & 1, l))
+    wave += [(1, 0)] * 400
+    summ, crcs = rx_wave_robust(cfg, wave)
+    assert summ[:4] == [("byte", b) for b in data] and summ[-1] == ("end", "stuff") and crcs == [0]
+    exp_bytes = [v for k, v in summ if k == "byte"]
+    _t, got = await rx_run(chip, rx_collect_prog(cfg, nmax=10), wave, (1, 0), 14)
+    n = len(exp_bytes)
+    assert got[0] == n and got[4:4 + n] == exp_bytes, \
+        f"bytes {got[:4 + n]}, spec count {n} {exp_bytes}"
+    assert got[1] == 0x08, f"status {got[1]:#04x}, spec 0x08 (stuff error)"
+    assert got[2:4] == [0, 0], f"CRC-15 residual {got[2:4]}, spec 0"
+
+
+@cocotb.test()
+async def test_ser_rx_sample_point_and_edge_resync(dut):
+    """serial_engine.md: 'the line is sampled S clocks after the last edge,
+    then every P clocks while no edge comes'; 'Every edge restarts the bit
+    timer'; S = k3[3:0]:k2, P = k1[3:0]:k0. NRZ, idle 0, no stuffing, P =
+    600. The line goes high for 400 clocks, low for 4500, high for 4800,
+    then low. With S = 100 the short first level is sampled: bytes 0x01,
+    0xFE. With S = 500 (needs k3) the edge at 400 restarts the timer before
+    any sample: bytes 0x80, 0x7F. (S = 244, i.e. k3 ignored, would give
+    0x01.)"""
+    chip = await new_chip(dut)
+    I_, H_ = (0, 1), (1, 1)
+    wave = [H_] * 400 + [I_] * 4500 + [H_] * 4800 + [I_] * 3000
+    fails = []
+    for S, exp in ((100, [0x01, 0xFE]), (500, [0x80, 0x7F])):
+        cfg = SerCfg(P=600, S=S, rx_en=1)
+        summ, _ = rx_wave_robust(cfg, wave, ds=(1, 2, 3, 4, 5), s_adjs=(-3, 0, 3))
+        assert summ == [("byte", b) for b in exp]
+        a = Asm()
+        fw_ser_config(a, cfg)
+        a.set(MK, 1, PP)
+        a.srx(0); a.store(0, 0)
+        a.srx(0); a.store(0, 1)
+        fw_report(a, 2)
+        a.halt()
+        _t, got = await rx_run(chip, a, wave, I_, 2)
+        if got != exp:
+            fails.append((S, [hex(x) for x in got], [hex(x) for x in exp]))
+    assert not fails, f"(S, got, spec): {fails}"
+
+
+@cocotb.test()
+async def test_ser_srx_outcomes_and_flag(dut):
+    """serial_engine.md / isa.md SRX row. A handshake packet SYNC, 0xD2:
+      * byte waiting: 'Rd = the byte, flag = 0' (flag preset 1 by CMP);
+      * SRD status mid-packet: bit 1 'in a received packet' = 1, bit 0 = 0
+        (the byte was taken);
+      * after the packet, before reading on: bit 0 (PID waiting) + bit 2
+        (SE0) = 0x05;
+      * 'A byte is reported before an end that came after it': SRX -> PID,
+        flag 0;
+      * the end: 'Rd unchanged, flag = 1', quickly (well inside its 4000-
+        clock timeout);
+      * 'the end is consumed: the next SRX waits for a new byte' -> its 992-
+        clock timeout expires: Rd unchanged, flag = 1, >= 992 clocks;
+      * status afterwards 0x04."""
+    chip = await new_chip(dut)
+    a = Asm()
+    fw_ser_config(a, USB_CFG)
+    a.set(MK2, 0, PP)
+    a.ldi(0, 0x5C)
+    a.set(MK, 1, PP)
+    a.cmp(1, 1)
+    a.srx(0)
+    fw_store_flag(a, 1, 0)
+    a.store(0, 1)
+    a.srd(2, 0); a.store(2, 2)
+    a.delay(94, 1)                    # 3008 clocks: packet and EOP are over
+    a.srd(2, 0); a.store(2, 3)
+    a.cmp(1, 1)
+    a.srx(0)
+    fw_store_flag(a, 1, 4)
+    a.store(0, 5)
+    a.ldi(0, 0x5C)
+    a.set(MK2, 1, KEEP)
+    a.srx(0, 125, 1)                  # 4000 clocks
+    a.set(MK2, 0, KEEP)
+    fw_store_flag(a, 1, 6)
+    a.store(0, 7)
+    a.set(MK2, 1, KEEP)
+    a.srx(0, 31, 1)                   # 992 clocks
+    a.set(MK2, 0, KEEP)
+    fw_store_flag(a, 1, 8)
+    a.store(0, 9)
+    a.srd(2, 0); a.store(2, 10)
+    fw_report(a, 11)
+    a.halt()
+    bits, _ = ser_tx_bits(USB_CFG.but(crc_tx=0), [0x80, 0xD2])
+    wave = bits_to_wave(bits, 33, tail=200, idle_pins=J)
+    assert rx_wave_robust(USB_CFG, wave)[0] == [("byte", 0x80), ("byte", 0xD2), ("end", "se0")]
+    _t, got = await rx_run(chip, a, wave, J, 11)
+    assert got[0:2] == [0, 0x80], f"first SRX (flag, Rd) = {got[0:2]}, spec (0, 0x80)"
+    assert got[2] & 0x3F == 0x02, f"status mid-packet {got[2]:#04x}: spec bit 1 set, bit 0 clear"
+    assert got[3] == 0x05, f"status with PID waiting after the end {got[3]:#04x}, spec 0x05"
+    assert got[4:6] == [0, 0xD2], f"byte before end: (flag, Rd) = {got[4:6]}, spec (0, 0xD2)"
+    assert got[6:8] == [1, 0x5C], f"end: (flag, Rd) = {got[6:8]}, spec (1, unchanged 0x5C)"
+    assert got[8:10] == [1, 0x5C], f"after consumed end: (flag, Rd) = {got[8:10]}, spec (1, 0x5C)"
+    assert got[10] == 0x04, f"final status {got[10]:#04x}, spec 0x04"
+    e = chip.pin_edges(MK2)
+    rises = [c for c, s in e if s == "1"]
+    falls = [c for c, s in e if s == "0" and c > rises[0]]
+    g_end, g_to = falls[0] - rises[0], falls[1] - rises[1]
+    assert g_end < 100, f"SRX with an end pending took {g_end} cycles (timeout 4000)"
+    assert g_to >= 992, f"SRX after the end was consumed returned after {g_to} cycles (< timeout 992)"
+
+
+@cocotb.test()
+async def test_ser_srx_timeout_encoding_exact(dut):
+    """serial_engine.md: 'timeout is mantissa << (exponent * 5) clocks,
+    mantissa 0-127 and exponent 0-3 (7 and 2 bits of the immediate)'; isa.md
+    SRX row: 'Timeout = imm[6:0] << (imm[8:7] * 5) cycles ... same countdown
+    counter as DELAY/WAIT'. Nothing arrives (line idle J), so each SRX
+    times out: Rd unchanged (0x5C), flag 1.
+    ASSUMPTION: like WAIT ('3+N if a timeout is set', architecture.md) an
+    SRX that times out occupies exactly 3 + N cycles, so the marker gap is
+    SET (3) + 3 + N."""
+    chip = await new_chip(dut)
+    cases = [(1, 0), (64, 0), (127, 0), (1, 1), (5, 1), (1, 2), (3, 2), (1, 3)]
+    a = Asm()
+    fw_ser_config(a, USB_CFG)
+    a.set(MK, 0, PP)
+    a.delay(10)
+    a.ldi(0, 0x5C)
+    for m, e in cases:
+        a.set(MK, 1, KEEP)
+        a.srx(0, m, e)
+        a.set(MK, 0, KEEP)
+        a.delay(10)
+    fw_store_flag(a, 3, 0)
+    a.store(0, 1)
+    fw_report(a, 2)
+    a.halt()
+    await chip.run(a, data=[0] * 8, ext={1: 1})
+    got = await chip.host_read_n(2, timeout=60000)
+    assert got == [1, 0x5C], f"(flag, Rd) after timeouts = {got}, spec (1, 0x5C)"
+    e = chip.pin_edges(MK)
+    rises = [c for c, s in e if s == "1"]
+    falls = [c for c, s in e if s == "0" and c > rises[0]]
+    gaps = [f - r for r, f in zip(rises, falls)]
+    exp = [6 + delay_cycles(m, ex) for m, ex in cases]
+    assert gaps == exp, f"SRX timeout gaps {gaps}, spec {exp} for (mant, exp) {cases}"
+
+
+@cocotb.test()
+async def test_ser_srx_zero_mantissa_waits_forever(dut):
+    """serial_engine.md: '0 waits forever, like WAIT'; isa.md SRX row:
+    'mantissa 0 = unbounded (WAIT's rule)'. For each exponent 0-3 with
+    mantissa 0, SRX stays blocked well past any timeout it could be
+    mistaken for, then returns the first byte of a packet (0x80, flag 0)."""
+    chip = await new_chip(dut)
+    a = Asm()
+    fw_ser_config(a, USB_CFG)
+    a.set(MK, 0, PP)
+    a.set(MK2, 0, PP)
+    for e in range(4):
+        a.set(MK, 1, KEEP)            # round e: waiting
+        a.ldi(0, 0x5C)
+        a.cmp(0, 0)
+        a.srx(0, 0, e)
+        a.set(MK2, 1, KEEP)           # SRX returned
+        fw_store_flag(a, 3, 2 * e)
+        a.store(0, 2 * e + 1)
+        fw_drain(a)
+        a.set(MK2, 0, KEEP)
+        a.set(MK, 0, KEEP)            # round e done
+    fw_report(a, 8)
+    a.halt()
+    bits, _ = ser_tx_bits(USB_CFG.but(crc_tx=0), [0x80, 0xD2])
+    wave = bits_to_wave(bits, 33, tail=100, idle_pins=J)
+    await chip.run(a, data=[0] * 16, ext={1: 1})
+    rises = lambda: sum(1 for _c, st in chip.pin_edges(MK) if st == "1")  # noqa: E731
+    for e, hold in ((0, 2000), (1, 2000), (2, 5000), (3, 40000)):
+        await chip.wait_until(lambda: rises() >= e + 1, 4000, f"round {e} ready")
+        await chip.clk(20)
+        for _ in range(hold):
+            await chip.clk()
+            assert chip.drive(MK2) == "0", f"SRX mant=0 exp={e} returned with no packet"
+        await play_wave(chip, wave)
+    got = await chip.host_read_n(8)
+    assert got == [0, 0x80] * 4, f"(flag, Rd) per exponent: {got}, spec (0, 0x80) each"
+
+
+@cocotb.test()
+async def test_ser_rx_overrun_and_clear_command(dut):
+    """serial_engine.md: 'If a byte completes while the previous one is
+    still waiting, the new one replaces it and the sticky overrun bit is
+    set.' Firmware reads nothing until a 6-byte packet is over: status =
+    0x15 (bit 0 waiting, 2 SE0, 4 overrun). SCFG 15 bit 0: 'clear the
+    sticky status bits and a pending end of packet' -> status 0x01 (the
+    byte still waits: the command does not name it). SRX then returns the
+    *last* byte (the CRC high byte), flag 0; the next SRX gets no end (it
+    was cleared) and runs to its 992-clock timeout: flag 1, Rd unchanged.
+    Final status 0x00."""
+    chip = await new_chip(dut)
+    data = [0x80, 0xC3, 0x11, 0x22]
+    exp_bytes = usb_packet_bytes(data)
+    bits, _ = ser_tx_bits(USB_CFG, data)
+    wave = bits_to_wave(bits, 33, tail=200, idle_pins=J)
+    a = Asm()
+    fw_ser_config(a, USB_CFG)
+    a.set(MK2, 0, PP)
+    a.set(MK, 1, PP)
+    a.wait(GO7, 1)
+    a.srd(2, 0); a.store(2, 0)
+    a.ldi(3, 1); a.scfg(3, 15)
+    a.srd(2, 0); a.store(2, 1)
+    a.cmp(0, 0)
+    a.srx(0)
+    fw_store_flag(a, 3, 2)
+    a.store(0, 3)
+    a.set(MK2, 1, KEEP)
+    a.srx(0, 31, 1)
+    a.set(MK2, 0, KEEP)
+    fw_store_flag(a, 3, 4)
+    a.store(0, 5)
+    a.srd(2, 0); a.store(2, 6)
+    fw_report(a, 7)
+    a.halt()
+    await chip.run(a, data=[0] * 8, ext={1: 1})
+    await chip.wait_drive(MK, "1", 3000)
+    await chip.clk(30)
+    await play_wave(chip, wave)
+    chip.set_ext(GO7, 1)
+    got = await chip.host_read_n(7)
+    last = exp_bytes[-1]
+    assert got[0] == 0x15, f"status after overrun {got[0]:#04x}, spec 0x15"
+    assert got[1] == 0x01, f"status after command 15 bit 0 {got[1]:#04x}, spec 0x01"
+    assert got[2:4] == [0, last], f"SRX after overrun (flag, Rd) {got[2:4]}, spec (0, last byte {last:#04x})"
+    assert got[4:6] == [1, last], f"SRX after the end was cleared (flag, Rd) {got[4:6]}, spec (1, {last:#04x})"
+    assert got[6] == 0x00, f"final status {got[6]:#04x}"
+    e = chip.pin_edges(MK2)
+    r = [c for c, s in e if s == "1"][0]
+    f = [c for c, s in e if s == "0" and c > r][0]
+    assert f - r >= 992, f"pending end not cleared by command 15: SRX returned after {f - r} cycles"
+
+
+@cocotb.test()
+async def test_ser_sticky_bits_cleared_when_next_packet_starts(dut):
+    """serial_engine.md: 'Bits 2-4 are sticky: set by the event, cleared by
+    command 15 bit 0 or when the next packet starts.' Packet A overruns
+    (status after draining 0x14); packet B is read in time and ends by SE0
+    (0x04: A's overrun gone); packet C ends by a stuff error (0x08: B's SE0
+    bit gone; C's own EOP SE0 is only what the engine waits for after the
+    error -- 'after a stuff error ... in se0 mode the engine waits for the
+    packet's SE0 and then the idle level' -- not the end of the packet, so
+    bit 2 stays 0). No clear command is used.
+    ASSUMPTION: bit 2 'last packet ended by SE0' is not set by the SE0 seen
+    while waiting after a stuff error."""
+    chip = await new_chip(dut)
+    bits_a, _ = ser_tx_bits(USB_CFG, [0x80, 0xC3, 0x11, 0x22])
+    wa = bits_to_wave(bits_a, 33, tail=200, idle_pins=J)
+    bits_b, _ = ser_tx_bits(USB_CFG.but(crc_tx=0), [0x80, 0xD2])
+    wb = bits_to_wave(bits_b, 33, tail=200, idle_pins=J)
+    wc = usb_stuff_error_wave(lead=0, tail=200)[0]
+    a = Asm()
+    fw_ser_config(a, USB_CFG)
+    a.set(MK, 1, PP)
+    a.wait(GO7, 1)
+    fw_drain(a)
+    a.srd(2, 0); a.store(2, 0)
+    a.set(MK, 0, KEEP)
+    fw_drain(a)
+    a.srd(2, 0); a.store(2, 1)
+    a.set(MK, 1, KEEP)
+    fw_drain(a)
+    a.srd(2, 0); a.store(2, 2)
+    fw_report(a, 3)
+    a.halt()
+    await chip.run(a, data=[0] * 8, ext={1: 1})
+    await chip.wait_drive(MK, "1", 3000)
+    await chip.clk(30)
+    await play_wave(chip, wa)
+    chip.set_ext(GO7, 1)
+    await chip.wait_drive(MK, "0", 3000, "packet A drained")
+    await chip.clk(30)
+    await play_wave(chip, wb)
+    await chip.wait_drive(MK, "1", 3000, "packet B drained")
+    await chip.clk(30)
+    await play_wave(chip, wc)
+    got = await chip.host_read_n(3)
+    assert got == [0x14, 0x04, 0x08], f"status after A, B, C = {[hex(x) for x in got]}, spec 0x14 0x04 0x08"
+
+
+@cocotb.test()
+async def test_ser_rx_abandon_command(dut):
+    """serial_engine.md k = 15 bit 1: 'abandon the packet being received:
+    drop a waiting byte, skip the rest of the packet (see Receive), signal
+    no end'; Receive: after an abandon, outside se0 mode, the engine waits
+    'for K+1 bit times (1 if K = 0) at the idle level without a break'.
+    NRZ, idle 0, P = 40, K = 0. Byte 0xF5 arrives and is left waiting; the
+    line stays high for 40 bit times (it would make five 0xFF bytes), then
+    returns to idle. Mid-way the firmware reads status (bit 0 waiting, bit
+    1 in a packet), abandons, and reads status again: bit 0 clear (the
+    byte was dropped). After the line is idle: bits 0/1/3/4 clear, and an SRX
+    with a 100-clock timeout runs to its timeout (no end is signalled, no
+    byte): flag 1, Rd unchanged. A new packet (0x6B, 0x0D) is then received
+    normally."""
+    chip = await new_chip(dut)
+    P = 40
+    cfg = SerCfg(P=P, S=20, rx_en=1)
+    I_, H_ = (0, 1), (1, 1)
+    w1 = bits_to_wave([(b, 1) for b in [(0xF5 >> i) & 1 for i in range(8)]], P)
+    w1 += [H_] * (40 * P)
+    w1_idle = [I_] * 600
+    w2 = bits_to_wave([(b, 1) for b in [(x >> i) & 1 for x in (0x6B, 0x0D) for i in range(8)]], P)
+    w2 += [I_] * 400
+    assert rx_wave_robust(cfg, [I_] * 40 + w2)[0][:2] == [("byte", 0x6B), ("byte", 0x0D)]
+    assert ser_rx_summary(ser_rx_decode(cfg, [I_] * 40 + w1)[0])[:3] == \
+        [("byte", 0xF5), ("byte", 0xFF), ("byte", 0xFF)]   # what abandon must stop
+    a = Asm()
+    fw_ser_config(a, cfg)
+    a.set(MK2, 0, PP)
+    a.set(MK, 1, PP)
+    a.wait(GO7, 1)                    # harness: byte 1 is waiting, line high
+    a.srd(2, 0); a.store(2, 0)
+    a.ldi(3, 2); a.scfg(3, 15)
+    a.srd(2, 0); a.store(2, 1)
+    a.wait(GO7, 0)                    # harness: line idle for a while
+    a.srd(2, 0); a.store(2, 2)
+    a.ldi(0, 0x5C)
+    a.set(MK2, 1, KEEP)
+    a.srx(0, 100, 0)
+    a.set(MK2, 0, KEEP)
+    fw_store_flag(a, 3, 3)
+    a.store(0, 4)
+    a.set(MK, 0, KEEP)
+    a.srx(0); a.store(0, 5)
+    a.srx(0); a.store(0, 6)
+    fw_report(a, 7)
+    a.halt()
+    await chip.run(a, data=[0] * 8, ext={0: 0, 1: 1})
+    await chip.wait_drive(MK, "1", 3000)
+    await chip.clk(30)
+    await play_wave(chip, w1[:8 * P + 4 * P])
+    chip.set_ext(GO7, 1)
+    await play_wave(chip, w1[8 * P + 4 * P:])
+    await play_wave(chip, w1_idle)
+    chip.set_ext(GO7, 0)
+    await chip.wait_drive(MK, "0", 3000, "ready for packet 2")
+    await chip.clk(30)
+    await play_wave(chip, w2)
+    got = await chip.host_read_n(7)
+    assert got[0] & 0x03 == 0x03, f"status before abandon {got[0]:#04x}: spec byte waiting, in a packet"
+    assert got[1] & 0x01 == 0, f"status after abandon {got[1]:#04x}: the waiting byte was not dropped"
+    assert got[2] & 0x1B == 0, \
+        f"status after the line went idle {got[2]:#04x}: spec bits 0/1/3/4 clear (bytes kept arriving?)"
+    assert got[3:5] == [1, 0x5C], f"SRX after abandon (flag, Rd) {got[3:5]}, spec (1, 0x5C)"
+    e = chip.pin_edges(MK2)
+    r = [c for c, s in e if s == "1"][0]
+    f = [c for c, s in e if s == "0" and c > r][0]
+    assert f - r >= 100, f"SRX after abandon returned after {f - r} cycles: an end was signalled"
+    assert got[5:7] == [0x6B, 0x0D], f"next packet {[hex(x) for x in got[5:7]]}"
+
+
+@cocotb.test()
+async def test_ser_rx_off_while_transmitting(dut):
+    """serial_engine.md: 'Receive is off from the first transmitted bit
+    until the line is idle again.' USB settings (rx_en on); the pads carry
+    the engine's own transmission back to the receiver (architecture.md
+    rule (2): uio_in reflects the pad). During the packet SRD bit 5
+    'transmit busy' = 1 and bits 0/1 = 0; afterwards status 0x00 and SRX
+    with a 992-clock timeout gets nothing (flag 1, Rd unchanged, full
+    timeout). Receive works again after: a packet sent by the harness then
+    arrives (0x80, 0xD2, end)."""
+    chip = await new_chip(dut)
+    a = Asm()
+    fw_ser_config(a, USB_CFG)
+    a.set(MK, 0, PP)
+    a.set(MK2, 0, PP)
+    for i, b in enumerate([0x80, 0xC3, 0x01, 0x02]):
+        a.ldi(1, b)
+        a.stx(1)
+    a.srd(2, 0); a.store(2, 0)
+    a.delay(94, 1)
+    a.srd(2, 0); a.store(2, 1)
+    a.ldi(0, 0x5C)
+    a.set(MK, 1, KEEP)
+    a.srx(0, 31, 1)
+    a.set(MK, 0, KEEP)
+    fw_store_flag(a, 3, 2)
+    a.store(0, 3)
+    a.set(MK2, 1, KEEP)
+    a.srx(0); a.store(0, 4)
+    a.srx(0); a.store(0, 5)
+    a.ldi(0, 0x5C)
+    a.srx(0)
+    fw_store_flag(a, 3, 6)
+    fw_report(a, 7)
+    a.halt()
+    bits, _ = ser_tx_bits(USB_CFG.but(crc_tx=0), [0x80, 0xD2])
+    wave = bits_to_wave(bits, 33, tail=200, idle_pins=J)
+    await chip.run(a, data=[0] * 8, ext={1: 1})
+    await chip.wait_drive(MK2, "1", 20000, "firmware ready to receive")
+    await chip.clk(30)
+    await play_wave(chip, wave)
+    got = await chip.host_read_n(7)
+    assert got[0] & 0x23 == 0x20, f"status during transmit {got[0]:#04x}: spec busy (bit 5), not receiving"
+    assert got[1] == 0x00, f"status after transmit {got[1]:#04x}, spec 0x00 (own packet not received)"
+    assert got[2:4] == [1, 0x5C], f"SRX after own packet (flag, Rd) {got[2:4]}, spec (1, 0x5C)"
+    e = chip.pin_edges(MK)
+    r = [c for c, s in e if s == "1"][0]
+    f = [c for c, s in e if s == "0" and c > r][0]
+    assert f - r >= 992, f"SRX after own packet returned after {f - r} cycles: something was received"
+    assert got[4:7] == [0x80, 0xD2, 1], f"receive after transmit: {got[4:7]}, spec 0x80 0xD2 end"
+
+
+@cocotb.test()
+async def test_ser_srd_live_pins_and_other_k(dut):
+    """serial_engine.md SRD table: status bit 6 'SE0 on the pins now', bit 7
+    'the receive pin now'; 'other | 0'. USB settings with rx_en = 0 (no
+    packet can start); the host sets (D+, D-) to J, K, SE0 and (1,1) and
+    reads status: rx_pin = 0 -> 0x00 0x80 0x40 0x80; after SCFG k = 4 with
+    rx_pin = 1 -> 0x80 0x00 0x40 0x80. Bit 6 is 'both pins low now (in any
+    mode)': with se0 mode then turned off, (0,0) still reads 0x40 and (1,0)
+    0x00 (rx_pin still 1). SRD k = 3, 7, 15 write 0 to a register holding
+    0xFF."""
+    chip = await new_chip(dut)
+    cfg = USB_CFG.but(rx_en=0)
+
+    def srd_send(a):
+        a.wait(PIN_GO, 1)
+        a.srd(0, 0)
+        a.out(0)
+        a.set(PIN_STATUS, 1)
+        a.wait(PIN_GO, 0)
+        a.set(PIN_STATUS, 0)
+
+    a = Asm()
+    fw_ser_config(a, cfg)
+    for _ in range(4):
+        srd_send(a)
+    a.ldi(1, cfg.but(rx_pin=1).flags())
+    a.scfg(1, 4)
+    for _ in range(4):
+        srd_send(a)
+    a.ldi(1, cfg.but(rx_pin=1, se0=0).flags())
+    a.scfg(1, 4)
+    for _ in range(2):
+        srd_send(a)
+    for k in (3, 7, 15):
+        a.ldi(1, 0xFF)
+        a.srd(1, k)
+        fw_send(a, 1)
+    a.halt()
+    await chip.run(a, ext={1: 1})
+    combos = [(0, 1), (1, 0), (0, 0), (1, 1)]
+    got = []
+    for _rx in (0, 1):
+        for p0, p1 in combos:
+            chip.set_ext(0, p0)
+            chip.set_ext(1, p1)
+            await chip.clk(12)
+            got.append(await chip.host_read())
+    for p0, p1 in ((0, 0), (1, 0)):
+        chip.set_ext(0, p0)
+        chip.set_ext(1, p1)
+        await chip.clk(12)
+        got.append(await chip.host_read())
+    got += await chip.host_read_n(3)
+    exp = [0x00, 0x80, 0x40, 0x80, 0x80, 0x00, 0x40, 0x80, 0x40, 0x00, 0, 0, 0]
+    assert got == exp, f"SRD {[hex(x) if x is not None else x for x in got]}, spec {[hex(x) for x in exp]}"
+
+
+@cocotb.test()
+async def test_ser_flag_and_register_effects(dut):
+    """isa.md: SRD 'Flag untouched'; SRX is 'A fifth flag-writer' (CALL
+    notes list CMP/TEST-bit/WAIT/ADD/SRX as the flag writers, so SCFG and
+    STX do not write it); SCFG/STX: 'Rd is the *source*'; SRD writes Rd
+    only. With flag 1 and then flag 0, SCFG, SRD and STX run; the flag
+    survives; R0/R1 (sources) are unchanged; SRD k = 3 gives 0 and SRD k = 0
+    gives the status (pin 0 high: 0x80) in their destination registers."""
+    chip = await new_chip(dut)
+    cfg = SerCfg(P=10, S=5)
+    a = Asm()
+    fw_ser_config(a, cfg)
+    a.ldi(0, 0x11); a.ldi(1, 0x22); a.ldi(2, 0x33); a.ldi(3, 0x44)
+    a.srd(3, 0)
+    a.cmp(0, 0)
+    a.scfg(1, 6)
+    a.srd(2, 3)
+    a.stx(0)
+    a.store(3, 10)
+    fw_store_flag(a, 3, 0)
+    a.ldi(3, 0x99)
+    a.cmp(0, 1)
+    a.scfg(1, 6)
+    a.srd(3, 3)
+    a.stx(1)
+    a.store(3, 11)
+    fw_store_flag(a, 3, 1)
+    a.store(0, 2); a.store(1, 3); a.store(2, 4)
+    a.load(3, 10); a.store(3, 5)
+    a.load(3, 11); a.store(3, 6)
+    fw_report(a, 7)
+    a.halt()
+    await chip.run(a, data=[0] * 16, ext={0: 1, 1: 1})
+    got = await chip.host_read_n(7)
+    assert got == [1, 0, 0x11, 0x22, 0x00, 0x80, 0x00], \
+        f"(flag1, flag0, R0, R1, SRD k3, SRD k0, SRD k3) = {[hex(x) for x in got]}"
+
+
+@cocotb.test()
+async def test_ser_reset_mid_packet(dut):
+    """serial_engine.md: 'Registers reset to 0 (engine off)'; architecture.md
+    reset state: protocol pins input (uio_oe 0x20); 'Reset -> LOAD'. A reset
+    in the middle of a USB transmission releases the pins at once, nothing
+    resumes after a new boot, and the status reads 0x00 (not busy, no sticky
+    bits; line J)."""
+    chip = await new_chip(dut)
+    a = Asm()
+    fw_ser_config(a, USB_CFG)
+    for i, b in enumerate([0x80, 0xC3, 0xFF, 0x00, 0x55, 0xAA]):
+        a.ldi(i % 4, b)
+        a.stx(i % 4)
+    fw_spin(a)
+    await chip.run(a, ext={1: 1})
+    await chip.wait_until(lambda: chip.drive(1) != "Z", 3000, "transmission started")
+    await chip.clk(100)
+    await chip.reset()
+    for _ in range(20):
+        assert chip.oe_int() == 0x20, f"uio_oe {chip.s_oe} after reset mid-packet"
+        await chip.clk()
+    b = Asm()
+    b.wait(PIN_GO, 1)
+    b.srd(0, 0)
+    b.out(0)
+    b.set(PIN_STATUS, 1)
+    b.wait(PIN_GO, 0)
+    b.set(PIN_STATUS, 0)
+    b.halt()
+    await chip.boot(b.image())
+    chip.set_ext(1, 1)
+    await chip.clk(3)
+    await chip.start()
+    for _ in range(1500):
+        await chip.clk()
+        assert chip.drive(0) == "Z" and chip.drive(1) == "Z", "engine drove pins after reset"
+    assert await chip.host_read() == 0x00
+
+
+# ===========================================================================
+# Code in the data region (isa.md Branch format, 2026-11-04 text)
+# ===========================================================================
+@cocotb.test()
+async def test_code_runs_in_data_region(dut):
+    """isa.md Branch format: 'A branch, CALL, RET or fall-through past word
+    255 lands in words 256-511, fetches the data region (bytes 512-1023) and
+    executes it like any other code. Falling through from word 255 goes to
+    256, not 0, and a CALL from there returns to the full 9-bit address.'
+    'word w is fetched from bytes 2w/2w+1', so LOAD offset 2*(300-256)+1
+    reads the high byte of word 300. Also 3 cycles per instruction there
+    (architecture.md 'Uniform 3 cycles/instruction'; its Pipeline section
+    now also says words 256-511 are the data region and run as code)."""
+    chip = await new_chip(dut)
+    a = Asm()
+    a.ldi(1, 0x21)                 # 0
+    a.set(0, 0, PP)                # 1
+    a.jmp(255)                     # 2
+    a.org(10)
+    a.ldi(2, 0x23); a.out(2); a.ret()          # 10-12
+    a.org(255)
+    a.out(1)                       # 255
+    a.ldi(1, 0x22)                 # 256 (fall-through)
+    a.out(1)                       # 257
+    a.call(10)                     # 258 -> returns to 259
+    a.load(3, 2 * (300 - 256) + 1)  # 259: high byte of word 300
+    a.out(3)                       # 260
+    a.jmp(300)                     # 261
+    a.org(300)
+    a.ldi(0, 0x24)                 # 300 = 0x2024
+    a.out(0)                       # 301
+    a.set(0, 1, KEEP)              # 302
+    a.nop()                        # 303
+    a.set(0, 0, KEEP)              # 304
+    a.jmp(509)                     # 305
+    a.org(509)
+    a.ldi(0, 0x25); a.out(0); a.halt()         # 509-511
+    words = a.words()
+    assert len(words) == 512 and words[300] == 0x2024
+    await chip.run(a)
+    hist = await chip.wait_uo(6, timeout=3000)
+    assert hist == [0x21, 0x22, 0x23, 0x20, 0x24, 0x25], f"uo history {[hex(x) for x in hist]}"
+    e = chip.pin_edges(0)
+    r = [c for c, s in e if s == "1"][0]
+    f = [c for c, s in e if s == "0" and c > r][0]
+    assert f - r == 6, f"SET/NOP/SET in the data region: {f - r} cycles, spec 6"
+
+
+@cocotb.test()
+async def test_code_stored_into_data_region_executes(dut):
+    """isa.md: words 256-511 are 'the data region's bytes, and the CPU
+    fetches and runs them like any other code'; STORE writes data byte 512 +
+    imm. Firmware STOREs LDI R3,0x5A / OUT R3 / HALT over words 400-402
+    (preloaded as LDI R3,0xEE / OUT R3 / HALT) and jumps there."""
+    chip = await new_chip(dut)
+    new = Asm(); new.ldi(3, 0x5A); new.out(3); new.halt()
+    old = Asm(); old.ldi(3, 0xEE); old.out(3); old.halt()
+    a = Asm()
+    for i, byte in enumerate(new.image()):
+        a.ldi(0, byte)
+        a.store(0, 2 * (400 - 256) + i)
+    a.jmp(400)
+    a.org(400)
+    for w in old.words():
+        a.raw(w)
+    await chip.run(a)
+    assert await chip.wait_uo(1, timeout=2000) == [0x5A]
+
+
+@cocotb.test()
+async def test_pc_wraps_from_511_to_0(dut):
+    """isa.md: 'the PC, the CALL return register and next-PC are all 9
+    bits'. ASSUMPTION: falling through word 511 therefore wraps to word 0
+    (not stated in words). Word 0-7 count passes in R1; word 511 is a NOP."""
+    chip = await new_chip(dut)
+    a = Asm()
+    a.ldi(2, 1)        # 0
+    a.add(1, 2)        # 1
+    a.out(1)           # 2
+    a.ldi(3, 2)        # 3
+    a.cmp(1, 3)        # 4
+    a.beq(7)           # 5
+    a.jmp(511)         # 6
+    a.halt()           # 7
+    a.org(511)
+    a.nop()
+    await chip.run(a)
+    assert await chip.wait_uo(2, timeout=2000) == [1, 2]
