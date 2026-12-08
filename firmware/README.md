@@ -87,6 +87,27 @@ the brief.
   synchronizer margin per edge). Verified by `test/test_spi_target.py`
   against an independent mode-0 controller model, which also measures
   that limit (exact at 14, fails at 13).
+- `protocols/i2c_target.asm` -- I2C target (peripheral) at 7-bit
+  address 0x42, 100 and 400 kHz: an 8-register device. A write's first
+  data byte sets the register pointer, further bytes are written from
+  there and the pointer moves on (wrapping 7 -> 0); a read returns the
+  registers from the pointer on. Repeated START and STOP are recognised
+  at any byte boundary, other addresses get no ACK. SDA/SCL = pins 0/1,
+  open-drain. The one place two pins must be watched at once -- SCL high
+  in a byte's first bit, where a START or STOP may come -- is a polling
+  loop that reads SDA before SCL (the other order mistakes the
+  controller's SDA change just after SCL falls for a START or STOP; it
+  failed at 400 kHz). Everywhere the firmware needs time it stretches
+  the clock, as I2C allows, so nothing races the controller: the longest
+  stretch is 97 cycles (2 us) at 400 kHz. No indexed STORE, so register
+  writes go through a compare chain. Verified by
+  `test/test_i2c_target.py` against an independent controller model
+  written from UM10204, which honours stretching and checks the target
+  every cycle (drives only low, changes SDA only while SCL is low, data
+  set-up time): reset contents, write and read-back with a repeated
+  START, pointer wrap, other addresses (never ACKed, bus never driven),
+  STOP after the address, Sr after the pointer. Without the stretch after
+  a byte, 400 kHz writes are NACKed.
 - `protocols/onewire.asm` -- 1-Wire controller, standard speed (e.g. a
   DS18B20 temperature sensor): reset with presence detect, write byte,
   read byte, driven by the host in lockstep (command byte 1/2/3 over the

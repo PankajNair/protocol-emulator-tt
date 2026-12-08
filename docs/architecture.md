@@ -69,8 +69,12 @@ file stays focused on memory/area/pipeline/pin-level system integration.
   `WAIT` on SCLK edges needs no hardware change; it just has a lower speed
   limit than self-paced protocols. Measured: exact up to a 28-cycle SCLK
   period (1.79 MHz) with a phase-locked controller in simulation, rated
-  1.5 MHz for an asynchronous one. Targets that need two pins watched at
-  once (I2C target's START/STOP detection) remain deferred.
+  1.5 MHz for an asynchronous one.
+  **Update (2026-12-08): I2C target works in firmware**
+  (`firmware/protocols/i2c_target.asm`, 100 and 400 kHz). Two pins need
+  watching at once only while SCL is high in a byte's first bit, where a
+  START or STOP may come: a polling loop does it. Everywhere else the
+  firmware stretches the clock when it needs time, which I2C allows.
 
 ## Open questions
 

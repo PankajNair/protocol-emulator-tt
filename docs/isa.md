@@ -441,6 +441,10 @@ RX_BIT_LOOP:
   "last resort" treatment as 10M Ethernet ([protocol_timing.md](protocol_timing.md)),
   not a redesign if it does get tackled (the opcode set doesn't obviously
   block it, the timing budget just hasn't been worked out).
+  **Since done in firmware, no ISA change:** SPI target
+  (`spi_target.asm`, `WAIT` on SCLK edges) and I2C target
+  (`i2c_target.asm`, clock stretching plus a two-pin poll for START/STOP)
+  -- docs/architecture.md Scope.
 
 ## Open questions
 

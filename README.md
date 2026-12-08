@@ -32,8 +32,8 @@ protocol is a new program, loaded by the host after fabrication.
   USB host model that checks every packet's CRC, data toggle, bit rate
   and turnaround.
 - **Firmware:** UART TX and RX, UART self-test, SPI (modes 0-3), I2C
-  (100/400 kHz), SPI target (the chip as the peripheral, following an
-  external clock), and six protocols the chip wasn't designed for: a
+  (100/400 kHz), SPI and I2C targets (the chip as the peripheral, following an
+  external clock; the I2C one stretches it), and six protocols the chip wasn't designed for: a
   CAN 2.0A transmitter and receiver (stuffing, CRC-15, arbitration,
   clock resync; the receiver also at 500 kbit/s on the serial engine,
   ACK included), an SWD host (ARM debug port: reads a Cortex-M's

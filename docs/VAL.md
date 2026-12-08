@@ -426,6 +426,7 @@ shown to fail on injected bugs:
 |---|---|---|---|
 | `ws2812.asm` (LED chain, 20 instructions) | decoder written from the WS2812B datasheet | every pulse inside its +-150 ns window, incl. byte-boundary bits; cycle-exact to the header's budget | DELAY one cycle long (mutation #1: still inside the datasheet windows, caught by the exact budget), OUTB on the wrong bit |
 | `spi_target.asm` (SPI peripheral, mode 0) | mode-0 controller model | exact up to a 28-cycle SCLK period (1.79 MHz, phase-locked); rated 1.5 MHz for an asynchronous controller | inverted WAIT timeout flag. Dropping a synchronizer flop does not move the limit (instruction count bounds it) and is caught elsewhere |
+| `i2c_target.asm` (I2C target, 8 registers at 0x42) | controller model from UM10204: open-drain, honours stretching, checks every cycle that the target drives only low, changes SDA only while SCL is low and meets data set-up | 100 and 400 kHz: reset contents, write + read-back with a repeated START, pointer wrap on writes and reads; other addresses never ACKed and the bus never driven; STOP after the address, Sr after the pointer; longest stretch 97 cycles | no stretch after a byte (400 kHz writes NACKed). Found a real race while being written: polling SCL before SDA in a byte's first bit takes the controller's SDA change just after SCL falls for a STOP or START (failed at 400 kHz). A shorter set-up delay survives, correctly: the target's own delay only binds while it stretches, and at these speeds it still meets t_SU;DAT |
 | `onewire.asm` (1-Wire controller) | device model at the spec's worst case | presence, READ ROM with a valid CRC8, writes; every pulse and slot in spec | sampling 4 us late, a long write-1 pulse, a 450 us reset, an early presence sample; mutations #3, #9 |
 | `nec_ir.asm` (NEC IR transmitter) | IR receiver + NEC decoder model | frame decodes; carrier 38.11 kHz, 33% duty, every period in band; leader 8983/4503 us | complement bytes sent uninverted; a carrier 3% fast in one burst (caught only once every period is checked, not the average) |
 | `can_tx.asm` (CAN 2.0A transmitter, 50 kbit/s) | wired-AND bus: receiver node (destuffing, own CRC-15, ACKs only good frames), competing transmitter, error injector | frames 0-8 bytes incl. stuffing-heavy, no ACK, lost arbitration, bit error; every chip edge exactly on the 1000-cycle grid | an unbalanced 3-cycle pad, a wrong CRC polynomial, stuffing after 6; RTL #27/#28 (XOR/ADD) |
@@ -435,9 +436,10 @@ shown to fail on injected bugs:
 | `jtag.asm` (JTAG host, IEEE 1149.1) | two-device scan chain (4- and 6-bit IRs), full TAP controllers, TDO on falling edges; TMS/TDI stable while TCK high | both IDCODEs; IR capture 0b01 per device; BYPASS chain length 2; 32-bit USER write + read-back; 1/7/9/10/18/33/64-bit scans end in Run-Test/Idle | last bit on TMS = 0; IR path entered as DR; short byte not right-aligned; TDO sampled after the fall. Model and firmware both needed no fixes |
 | `ps2_host.asm` (PS/2 keyboard receiver) | keyboard model that owns the clock and honours the inhibit | scan codes in order, keyboard held off while the host is busy; bad frames dropped | no inhibit (bytes lost); parity check inverted. Found a real firmware race: re-arming before its own CLK release had passed the input synchronizer |
 
-The SPI target supersedes the architecture's "target roles deferred"
-decision for SPI (docs/architecture.md); I2C target, which needs two
-pins watched at once, stays deferred.
+The SPI and I2C targets supersede the architecture's "target roles
+deferred" decision (docs/architecture.md). The I2C target needs two pins
+watched at once only in a byte's first bit, and clock stretching gives it
+all the time it needs elsewhere.
 
 The host side is covered too: `firmware/host/pe_host.py` writes the boot
 and handshake protocols once, as generators of pin operations, so the
@@ -548,7 +550,7 @@ shadow of the driver state.
 | Gate | Pass criterion |
 |---|---|
 | `directed` | `make -C test -B`: all directed tests, the protocol firmware end to end (UART, WS2812, SPI target, 1-Wire, PS/2, SWD, JTAG, USB keyboard, serial engine) and the host library pass (84) |
-| `slow_protocols` | `make -C test slow`: protocol tests too slow to rerun per mutant (NEC IR, one 68 ms frame; CAN transmit and receive, 50 kbit/s; CAN receive at 500 kbit/s on the serial engine) |
+| `slow_protocols` | `make -C test slow`: protocol tests too slow to rerun per mutant (NEC IR, one 68 ms frame; CAN transmit and receive, 50 kbit/s; CAN receive at 500 kbit/s on the serial engine; the I2C target) |
 | `pytest` | golden-model self-check + assembler unit tests pass |
 | `board` | `make -C test board`: loopback, two-chip link, I2C, SPI pass |
 | `cov_default` | `make coverage-gate`, 100 seeds |
