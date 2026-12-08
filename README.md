@@ -45,7 +45,8 @@ protocol is a new program, loaded by the host after fabrication.
   run. See [docs/verification.md](docs/verification.md).
 - **Physical design:** hardened through the Tiny Tapeout flow on IHP
   SG13CMOS5L, the competition process: timing met at 50 MHz in all
-  corners with no slew or load violations, LVS clean, precheck and
+  corners (run the board at 50 MHz, not its 60 MHz; firmware timings
+  assume it) with no slew or load violations, LVS clean, precheck and
   gate-level test passing. The SRAM's Metal4 supply columns are bridged
   to the Metal4-only tile grid by a checked PDN script
   ([docs/VAL.md](docs/VAL.md) section 11).

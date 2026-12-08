@@ -69,7 +69,12 @@ against an independent model of the other end:
 
 ## How to test
 
-All signals are 3.3 V logic. The clock is 50 MHz.
+All signals are 3.3 V logic. **Set the project clock to 50 MHz**, not
+the demo board's 60 MHz: every firmware timing (UART baud divisors,
+serial-engine bit periods, `DELAY` counts) is computed for 50 MHz, and
+the design closes timing at 50 MHz in all corners (about 54 MHz at the
+slow corner). `pe_host.TTDemoBoardIO()` sets 50 MHz itself; another host
+must provide it.
 
 The host library `firmware/host/pe_host.py` does all of the following
 on the Tiny Tapeout demo board (MicroPython); the steps below are what it
