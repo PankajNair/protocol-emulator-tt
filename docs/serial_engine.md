@@ -172,3 +172,17 @@ the CRC has been shifted out onto the line.
 | `rx_pin` | 0 | |
 | K | 7 | six 1s |
 | CRC | width 16, poly 0x8005, start byte 2, all ones | CRC16 of data packets; tokens' CRC5 is checked by firmware |
+
+## Settings for CAN receive at 500 kbit/s (50 MHz clock)
+
+As `firmware/protocols/can_rx_engine.asm` uses them.
+
+| Setting | Value | Why |
+|---|---|---|
+| P | 100 | 500 kbit/s |
+| S | 62 | with a ~12-clock loop and synchronizer delay, about 75% of the transmitter's bit |
+| `rx_en`, `idle` | 1 | idle is recessive (high) |
+| `rx_pin` | 1 | RXD on pin 1; TXD on pin 0 is driven by `SET` for the ACK only |
+| `nrzi`, `diff`, `se0`, `crc_tx` | 0 | |
+| K | 5 | five equal bits |
+| CRC | width 15, poly 0x4599, start byte 0, zero | CAN's CRC-15 covers SOF onward |

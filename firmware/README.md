@@ -148,6 +148,25 @@ the brief.
   errors each reported and not ACKed. With resync disabled the nominal
   frames still pass but the +-1% ones fail; a wrong polynomial or a
   missing ACK fail everywhere.
+- `protocols/can_rx_engine.asm` -- the same CAN 2.0A receiver at 500
+  kbit/s, on the serial engine (100 clocks a bit, resync on every edge,
+  destuffing, CRC-15). Same checks, ACK and host protocol as `can_rx.asm`.
+  The engine delivers the frame as bytes, LSB first and not aligned to
+  the fields, so they are kept raw and decoded after the frame. The hard
+  part is the ACK, which falls a few bits after the last whole byte: when
+  the byte ending on CRC bit 12 arrives, the engine's CRC register has
+  low 13 bits 0 exactly when the CRC so far is right, and holds CRC bits
+  13 and 14 in its top two bits; a nibble table tracks the stuffing run,
+  so the firmware knows how many stuff bits come before the delimiter
+  and times the ACK from that byte's arrival. Just before the delimiter
+  the register must read 0 (all 15 CRC bits right). 253 of the 256
+  program words. Verified by `test/test_can_rx_engine.py` against the
+  `test_can_rx.py` transmitter node at 100 cycles a bit, nominal and
+  +-1%: frames chosen for every stuff position around the CRC end, CRC
+  errors at five positions, stuff, delimiter, ACK-delimiter and EOF
+  errors, and the ACK checked to lie inside its slot. Transmit stays on
+  `can_tx.asm`: a CAN header is not a whole number of bytes, and the
+  engine cannot see a lost arbitration.
 - `protocols/swd.asm` -- SWD (ARM Serial Wire Debug) host: JTAG-to-SWD
   line reset and DP/AP register reads and writes -- enough to read a
   Cortex-M's IDCODE and drive its debug port. SWDIO = pin 0 (turns around
