@@ -62,6 +62,7 @@ against an independent model of the other end:
 | `ps2_host.asm` | PS/2 keyboard/mouse receiver: follows the device's clock, inhibits it while busy |
 | `can_tx.asm` | CAN 2.0A transmitter, 50 kbit/s: stuffing, CRC-15, ACK, arbitration, bit-error detection |
 | `can_rx.asm` | CAN 2.0A receiver, 50 kbit/s: resyncs to the transmitter's clock, destuffing, CRC and form checks, ACKs good frames |
+| `can_rx_engine.asm` | CAN 2.0A receiver at 500 kbit/s on the serial engine: same checks, ACK and host protocol as `can_rx.asm`, ten times faster |
 | `swd.asm` | SWD host (ARM debug): line reset, DP/AP reads and writes, e.g. a Cortex-M's IDCODE |
 | `jtag.asm` | JTAG host (IEEE 1149.1): TAP reset, IR/DR scans of 1-255 bits, e.g. a scan chain's IDCODEs |
 | `usb_kbd.asm` | USB low-speed (1.5 Mbit/s) HID keyboard: plugs into a PC, enumerates and types a line of text; uses the serial engine |
