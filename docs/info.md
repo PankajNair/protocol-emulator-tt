@@ -57,6 +57,7 @@ against an independent model of the other end:
 | `spi.asm` | SPI controller, modes 0-3, full duplex, about 1 MHz by default |
 | `i2c.asm` | I2C controller, 7-bit addressing, reads and writes, clock stretching, 100 or 400 kHz |
 | `spi_target.asm` | SPI target (peripheral), mode 0, up to 1.5 MHz: the chip follows an external clock |
+| `i2c_target.asm` | I2C target (peripheral), 100/400 kHz: an 8-register device at address 0x42; clock stretching, repeated START |
 | `onewire.asm` | 1-Wire controller (e.g. DS18B20): reset/presence, write and read bytes; a protocol the chip wasn't designed for |
 | `nec_ir.asm` | NEC IR remote transmitter, 38 kHz carrier generated in firmware |
 | `ps2_host.asm` | PS/2 keyboard/mouse receiver: follows the device's clock, inhibits it while busy |
