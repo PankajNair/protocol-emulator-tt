@@ -2,9 +2,10 @@
  * Copyright (c) 2026 Pankaj Nair
  * SPDX-License-Identifier: Apache-2.0
  *
- * Shared DELAY/WAIT countdown counter (docs/isa.md, both opcodes'
- * rows) -- DELAY and WAIT never execute simultaneously on a
- * single-issue sequencer, so one counter serves both. Reloads on entry
+ * DELAY/WAIT/SRX countdown counter (docs/isa.md, the opcodes' rows),
+ * one per hardware thread (docs/threads.md) -- within a thread, DELAY,
+ * WAIT and SRX never execute simultaneously, so one counter serves all
+ * three. Reloads on entry
  * to EXECUTE with `mantissa << (exponent*5)` (isa_defs.v
  * `TIMEOUT_SHIFT`); a stale leftover count never matters since every
  * use reloads fresh. Needs 24 bits: DELAY's max reach is

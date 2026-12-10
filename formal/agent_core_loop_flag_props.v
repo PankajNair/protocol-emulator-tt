@@ -15,8 +15,10 @@
 // sets flag = carry out of Rd + imm8; CMPI (28) imm[8]=0 flag =
 // (Rd == imm8), imm[8]=1 CMPLTI flag = (Rd < imm8) unsigned. Branch
 // format section: the flag-writers are CMP, CMPI, TEST-bit, WAIT, ADD,
-// ADDI, SUB and SRX and nothing else. (ADD and XOR added 2026-10-23,
-// SRX 2026-11-04, SUB/ADDI/CMPI 2026-12.)
+// ADDI, SUB and SRX, plus THREAD TID (29, cond 10: flag = the executing
+// thread's number, docs/isa.md row 29 / threads.md), and nothing else.
+// (ADD and XOR added 2026-10-23, SRX 2026-11-04, SUB/ADDI/CMPI and TID
+// 2026-12.)
 // Formats (word = {high byte, low byte}, opcode = word[15:11]):
 //   LOOP     opcode | addr(9)=word[10:2] | Rd(2)=word[1:0]
 //   CMP      opcode | Rd=word[10:9] | Rs=word[8:7] | reserved
@@ -57,11 +59,19 @@
 module core_loop_flag_props (
     input wire        clk,
     input wire        rst_n,
+    input wire        exec_commit,      // DEBUG_PORTS (two-thread core: TSTART assume only)
+    input wire        thr_start,        // DEBUG_PORTS (two-thread core: TSTART assume only)
+    input wire        cur,              // DEBUG_PORTS (invariant; TID expected flag)
+    input wire        resuming,         // DEBUG_PORTS (two-thread core: invariant only)
+    input wire        pending_lx_tid,   // DEBUG_PORTS (two-thread core: invariant only)
+    input wire [1:0]  run_q,            // DEBUG_PORTS (two-thread core: invariant only)
+    input wire [1:0]  park_q,           // DEBUG_PORTS (two-thread core: invariant only)
+    input wire [1:0]  rdy_q,            // DEBUG_PORTS (two-thread core: invariant only)
     input wire [9:0]  mem_addr,
     input wire [7:0]  mem_rdata,
     input wire        pin_read,
     input wire        ser_rx_avail,
-    input wire [1:0]  state,       // DEBUG_PORTS
+    input wire [2:0]  state,       // DEBUG_PORTS
     input wire [8:0]  pc,          // DEBUG_PORTS
     input wire        flag,        // DEBUG_PORTS
     input wire        rf_we,       // DEBUG_PORTS
@@ -104,6 +114,28 @@ module core_loop_flag_props (
   // Environment: genuine reset at step 0 (async reset). Free after.
   // ======================================================================
   initial assume (!rst_n);
+  // Two-hardware-thread core (docs/threads.md): this file states
+  // single-thread behaviour, so thread 1 never runs -- the THREAD
+  // opcode's TSTART never commits. A program that never executes
+  // THREAD behaves exactly as on a single-thread core (threads.md);
+  // the threaded behaviour itself is agent_core_threads_props.v's.
+  always @(*) assume (!(rst_n && exec_commit && thr_start));
+  // Auxiliary invariant for k-induction (asserted, so itself proven):
+  // under that assume thread 1 never runs, so the core never parks,
+  // idles, resumes or switches threads, and every register write --
+  // the deferred LOAD/LOADX one included -- is thread 0's.
+  always @(posedge clk) begin
+    if (rst_n) begin
+      cover (run_q[0]);
+      assert (run_q[1] == 1'b0);
+      assert (cur == 1'b0);
+      assert (park_q == 2'b00);
+      assert (rdy_q == 2'b00);
+      assert (!resuming);
+      assert (!pending_lx_tid);
+      assert (state != 3'd4);
+    end
+  end
 
   // ----------------------------------------------------------------------
   // Commit identification (port level).
@@ -136,7 +168,8 @@ module core_loop_flag_props (
                           (cur_op == OP_ADD) || (cur_op == OP_SRX) ||
                           (entering && g_op == OP_RR && g_fn == 3'd2) ||
                           (entering && g_op == OP_ALUI2 && g_sel) ||
-                          (entering && g_op == OP_CMPI);
+                          (entering && g_op == OP_CMPI) ||
+                          (entering && g_op == 5'd29 && g_word[1:0] == 2'b10);
 
   // ----------------------------------------------------------------------
   // Ghost regfile, built from the regfile's write port (reset 0).
@@ -159,6 +192,7 @@ module core_loop_flag_props (
   wire       c_addi   = c_alui2 && g_sel;
   wire       c_cmpi   = entering && (g_op == OP_CMPI);
   wire [8:0] addi_full = {1'b0, g_rf[g_rd]} + {1'b0, g_imm8};
+  wire       c_tid    = entering && (g_op == 5'd29) && (g_word[1:0] == 2'b10);
 
   // Previous-cycle snapshots.
   reg       p_flag, p_exec, p_writer, p_loop, p_cmp, p_test, p_shift, p_wait, p_lvl, p_pin;
@@ -176,6 +210,7 @@ module core_loop_flag_props (
   reg       p_icarry;     // expected flag after ADDI: carry out of Rd + imm8
   reg       p_cmpi_flag;  // expected flag after CMPI/CMPLTI
   reg       p_cmpi_alt;   // the other CMPI variant's value (cover only)
+  reg       p_tid, p_tcur; // TID commit; the executing thread's number
 
   integer i;
   always @(posedge clk or negedge rst_n) begin
@@ -220,6 +255,8 @@ module core_loop_flag_props (
       p_icarry   <= 1'b0;
       p_cmpi_flag <= 1'b0;
       p_cmpi_alt <= 1'b0;
+      p_tid      <= 1'b0;
+      p_tcur     <= 1'b0;
     end else begin
       p_valid <= 1'b1;
       p_state <= state;
@@ -263,6 +300,8 @@ module core_loop_flag_props (
       p_icarry   <= addi_full[8];
       p_cmpi_flag <= g_sel ? (g_rf[g_rd] < g_imm8) : (g_rf[g_rd] == g_imm8);
       p_cmpi_alt  <= g_sel ? (g_rf[g_rd] == g_imm8) : (g_rf[g_rd] < g_imm8);
+      p_tid       <= c_tid;
+      p_tcur      <= cur;
     end
   end
 
@@ -399,6 +438,11 @@ module core_loop_flag_props (
       cover ( p_sel && !p_cmpi_flag &&  p_cmpi_alt &&  p_flag);
       assert (flag == p_cmpi_flag);
     end
+    // TID (THREAD cond 10): flag = the executing thread's number
+    if (chk && p_tid) begin
+      cover (p_flag != p_tcur);
+      assert (flag == p_tcur);
+    end
     if (chk && p_wait && state == S_FETCH_LO) begin
       cover (p_pin == p_lvl &&  p_flag);
       cover (p_pin != p_lvl && !p_flag);
@@ -447,6 +491,14 @@ endmodule
 
 bind protocol_cpu_core core_loop_flag_props u_core_loop_flag_props (
     .clk      (clk),
+    .exec_commit(exec_commit),
+    .thr_start(thr_start),
+    .cur(cur),
+    .resuming(resuming),
+    .pending_lx_tid(pending_lx_tid),
+    .run_q(run_q),
+    .park_q(park_q),
+    .rdy_q(rdy_q),
     .rst_n    (rst_n),
     .mem_addr (mem_addr),
     .mem_rdata(mem_rdata),

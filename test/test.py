@@ -860,13 +860,13 @@ async def test_testbit(dut):
 
 @cocotb.test()
 async def test_illegal_opcode(dut):
-    """An unassigned opcode value (29) and an unassigned RR function (6)
+    """An unassigned opcode value (30) and an unassigned RR function (6)
     decode as NOP -- execution continues normally past them, not stuck
     or crashed, and the RR one writes no register."""
     prog = [
         asm.ldi(0, 0x11),
         asm.out(0),
-        asm.raw(29),
+        asm.raw(30),
         asm._rr(0, 1, 6),
         asm.out(0),          # still 0x11
         asm.ldi(0, 0x22),
@@ -1003,7 +1003,7 @@ async def test_ret_without_call_misuse_flag(dut):
 
 @cocotb.test(skip=GL)  # observes only an internal flag; behavior covered by test_illegal_opcode
 async def test_illegal_opcode_sets_flag(dut):
-    """An unassigned opcode (29) decodes as NOP for execution purposes
+    """An unassigned opcode (30) decodes as NOP for execution purposes
     (already covered by test_illegal_opcode) but ALSO sets the sticky
     illegal_op_flag (docs/isa.md Undefined opcode behavior) -- confirmed
     via direct hierarchical probe, since firmware cannot observe this
@@ -1011,15 +1011,15 @@ async def test_illegal_opcode_sets_flag(dut):
     prog = [
         asm.ldi(0, 0x11),
         asm.out(0),
-        asm.raw(29),
+        asm.raw(30),
         asm.halt(),
     ]
     await reset_and_boot(dut, prog)
     core = dut.user_project.u_core
     await run_to_value(dut, 0x11)
     assert int(core.illegal_op_flag.value) == 0, "flag should still be clear before the illegal opcode executes"
-    await ClockCycles(dut.clk, 10)  # let the raw(29) instruction finish its EXECUTE cycle
-    assert int(core.illegal_op_flag.value) == 1, "unassigned opcode 29 should have set the sticky illegal_op_flag"
+    await ClockCycles(dut.clk, 10)  # let the raw(30) instruction finish its EXECUTE cycle
+    assert int(core.illegal_op_flag.value) == 1, "unassigned opcode 30 should have set the sticky illegal_op_flag"
     dut._log.info("illegal opcode correctly set illegal_op_flag while still executing as NOP")
 
 
@@ -1289,14 +1289,20 @@ async def test_reset_during_pending_writeback(dut):
     at SRAM address 10, which is what the SRAM read register returns in
     the restarted chip's first FETCH_LO (the 5-word check program stops
     the boot counter at 10), so a stale writeback shows as 0xC3 rather
-    than by luck as 0. Found by the blind mutation campaign: deleting
+    than by luck as 0. With two threads the writeback lands the cycle
+    after its commit whatever the state, so a surviving one would land in
+    the first LOAD-mode cycle after reset instead, with SRAM byte 0 --
+    also 0xC3 here. Found by the blind mutation campaign: deleting
     pending_lx_writeback's reset survived every simulation gate."""
+    # Every byte a stale writeback could carry is nonzero: SRAM byte 0
+    # (read in LOAD mode after reset), the LOAD's data, and the low byte
+    # of the instruction after the LOAD (its FETCH_LO read).
     loop = [
-        asm.out(1),          # word 0
-        asm.load(1, 0),      # word 1: R1 <= data[0]; writeback pending in word 2's FETCH_LO
-        asm.jmp(0),          # word 2
-        asm.nop(),           # words 3-4: never executed
-        asm.nop(),
+        asm.ldi(3, 0xC3),    # word 0: byte 0 = 0xC3
+        asm.store(3, 0xC3),  # word 1: data[0xC3] = 0xC3
+        asm.load(1, 0xC3),   # word 2: R1 <= 0xC3; writeback pending in word 3's FETCH_LO
+        asm.jmp(2),          # word 3: low byte 0x08
+        asm.nop(),           # word 4: never executed
         asm.ldi(3, 0xC3),    # word 5, never executed: low byte 0xC3 at SRAM address 10
     ]
     check_prog = [asm.out(0), asm.out(1), asm.out(2), asm.out(3), asm.halt()]

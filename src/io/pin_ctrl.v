@@ -79,6 +79,7 @@ module pin_ctrl (
     input  wire        outb_bit,
 
     output wire         pin_read,     // synchronized level at current pin_index (WAIT/INB)
+    output wire [7:0]   uio_sync,     // all synchronized uio levels (a parked thread's WAIT, docs/threads.md)
 
     output wire         start_rise,   // uio[6], LOAD mode only
     output wire         start_fall,
@@ -116,6 +117,7 @@ module pin_ctrl (
 
   assign ui_in_sync = ui_in_ff2;
   assign pin_read   = uio_in_ff2[pin_index];
+  assign uio_sync   = uio_in_ff2;
   assign ser_pin_sync = uio_in_ff2[1:0];
 
   // -----------------------------------------------------------------

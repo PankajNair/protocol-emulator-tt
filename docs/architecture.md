@@ -306,8 +306,8 @@ of the instruction is 100% complete by the end of its own `EXECUTE`" --
 `LOAD`/`LOADX` are the one case where that distinction matters, see
 below. Two timing exceptions, both by design (the serial engine's
 `STX`/`SRX` block the same way, see Serial engine), and both share the same
-countdown-counter hardware since they never execute simultaneously on a
-single-issue sequencer: `DELAY` stays in `EXECUTE` decrementing it
+countdown-counter hardware (one per hardware thread, docs/threads.md)
+since within a thread they never execute simultaneously: `DELAY` stays in `EXECUTE` decrementing it
 until it hits zero (3+N cycles, N from the immediate), and `WAIT` stays
 in `EXECUTE` until its pin condition is true *or* its own optional
 timeout counter expires (3+N if a timeout is set, 3+unbounded if not --

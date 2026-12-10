@@ -1584,3 +1584,47 @@ until its constants were biased toward values registers commonly hold.
 
 The blind census and the equivalence proofs of §20 and §24 were run on
 the RTL before v2; they are re-run once on the final RTL.
+
+## 26. Two hardware threads (2026-12)
+
+`core.v` now runs two instruction streams (docs/threads.md): per-thread
+PC, registers, flag, return stack and timer; a blocked `DELAY`/`WAIT`/
+`STX`/`SRX` parks and gives its turns to the other thread; opcode 29
+`THREAD` (`TSTART`, `TSTOP`, `TID`). A program that never executes
+`THREAD` behaves exactly as before.
+
+| Gate | What was added | Now |
+|---|---|---|
+| Directed | `test_threads.py` (start, private registers, alternation, parking, `TID`, `TSTOP` of a parked thread, restart, mailbox, the timing bound); `test_i2c_uart_bridge.py` (I2C target and UART at once, against the I2C controller model and an independent UART receiver); `test_lin_responder.py` (slow suite) | 106/106 |
+| Two-thread random differential (new gate `threads_random`) | `random_threads.py` makes two-thread programs (same termination rules, plus `TSTART`/`TSTOP`/`TID` in leaf positions); `golden_threads.py` replays every RTL commit on the committing thread's model in the RTL's order and compares both threads' state and everything shared | 100 seeds |
+| Spec-only suite | pass 6, from `threads.md` alone: 18 tests, 5 existing tests changed by the spec (opcode 29 is no longer reserved) | 150/150 |
+| Formal | `agent_core_threads_props.v`: isolation, scheduler, condition latch, abandonment, `THREAD`/`HALT`, a 3-cycle bound on waiting for a turn, the 4-cycle (5 for one `SRX` case) resume bound; 103 asserts, 96 covers | 13/13 proven, 479/479 covers + 17 deep |
+| RTL coverage | the two-thread random suite joins the coverage runs; `test_thread{0,1}_parked_srx_byte_and_end` (a parked `SRX` latching a byte and then the end, on either thread) and `test_thread1_stack_high_addresses`; waivers moved, two new ones cite proven thread properties (IDLE always has a parked thread; state never above IDLE) | 331/334 lines, 2808/2830 toggles, 0 unwaived |
+| Mutation gate | #51-58: writeback to the wrong thread, a parked `WAIT` always "met", parking with the other thread not ready, `TSTART` keeping the return stack, `HALT` stopping both, no alternation, `TID` inverted, one thread's timer reloaded by the other; the gate now also runs the two-thread random suite. Nine older entries were re-pointed at the threaded names (`flag_q[cur]`, `rs1_q[cur]`, ...), and #25's test was strengthened: with threads a writeback surviving reset would land in the first LOAD-mode cycle, with SRAM byte 0, which the test now makes nonzero | 58/58 killed |
+
+**Single-thread proofs kept meaningful.** Six core property files
+(`call_ret_misuse`, `datapath`, `illegal_opcode`, `loop_flag`, `reset`,
+`wait`) model one thread's registers, return stack and timer. Each now
+carries exactly one added assume -- `assume (!(rst_n && exec_commit &&
+thr_start))`, thread 1 never started -- plus seven invariants that make
+it inductive (`run_q[1]`, `cur`, `park_q`, `rdy_q`, `resuming`,
+`pending_lx_tid` all 0, `state` never IDLE). The parent accepted these
+assumes: what they exclude is exactly what `agent_core_threads_props.v`
+proves with no such assume, and the directed, two-thread random and
+spec-only suites exercise it. No existing assert was removed;
+`assert_superset.py` reports only these six assumes.
+
+**Found on the way, fixed before counting:**
+- the formal agent found the RTL made every resumed instruction wait a
+  cycle behind the other thread's `LOAD` writeback, while `threads.md`
+  said one cycle; the RTL now waits only for an `SRX` that writes a
+  register, and the spec says so;
+- the first `threads.md` timing claim ("at most 4 cycles late") was
+  wrong for an interval of several instructions: a directed test
+  measured +9 for `SET`/`DELAY 100`/`SET`; the spec now gives `3n+1` to
+  `3n+4`, and the measured 115 cycles;
+- the spec-only pass found 11 places where `threads.md` was ambiguous
+  (when a latch counts, when a holding thread parks, who runs after
+  `TSTART`, `TSTOP` of a stopped thread, thread 1's reset values, the
+  `HALT` row); each was settled from the RTL's behaviour and written
+  down.

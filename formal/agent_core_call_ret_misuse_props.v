@@ -51,9 +51,17 @@
 module core_call_ret_misuse_props (
     input wire        clk,
     input wire        rst_n,
+    input wire        exec_commit,      // DEBUG_PORTS (two-thread core: TSTART assume only)
+    input wire        thr_start,        // DEBUG_PORTS (two-thread core: TSTART assume only)
+    input wire        cur,              // DEBUG_PORTS (two-thread core: invariant only)
+    input wire        resuming,         // DEBUG_PORTS (two-thread core: invariant only)
+    input wire        pending_lx_tid,   // DEBUG_PORTS (two-thread core: invariant only)
+    input wire [1:0]  run_q,            // DEBUG_PORTS (two-thread core: invariant only)
+    input wire [1:0]  park_q,           // DEBUG_PORTS (two-thread core: invariant only)
+    input wire [1:0]  rdy_q,            // DEBUG_PORTS (two-thread core: invariant only)
     input wire [9:0]  mem_addr,
     input wire [7:0]  mem_rdata,
-    input wire [1:0]  state,                 // DEBUG_PORTS
+    input wire [2:0]  state,                 // DEBUG_PORTS
     input wire [8:0]  pc,                    // DEBUG_PORTS
     input wire        return_valid,          // DEBUG_PORTS
     input wire [8:0]  retaddr,               // DEBUG_PORTS
@@ -80,6 +88,28 @@ module core_call_ret_misuse_props (
   // Environment: genuine reset at step 0 (async reset). Free after.
   // ======================================================================
   initial assume (!rst_n);
+  // Two-hardware-thread core (docs/threads.md): this file states
+  // single-thread behaviour, so thread 1 never runs -- the THREAD
+  // opcode's TSTART never commits. A program that never executes
+  // THREAD behaves exactly as on a single-thread core (threads.md);
+  // the threaded behaviour itself is agent_core_threads_props.v's.
+  always @(*) assume (!(rst_n && exec_commit && thr_start));
+  // Auxiliary invariant for k-induction (asserted, so itself proven):
+  // under that assume thread 1 never runs, so the core never parks,
+  // idles, resumes or switches threads, and every register write --
+  // the deferred LOAD/LOADX one included -- is thread 0's.
+  always @(posedge clk) begin
+    if (rst_n) begin
+      cover (run_q[0]);
+      assert (run_q[1] == 1'b0);
+      assert (cur == 1'b0);
+      assert (park_q == 2'b00);
+      assert (rdy_q == 2'b00);
+      assert (!resuming);
+      assert (!pending_lx_tid);
+      assert (state != 3'd4);
+    end
+  end
 
   // ----------------------------------------------------------------------
   // Commit identification (port level).
@@ -298,6 +328,14 @@ endmodule
 
 bind protocol_cpu_core core_call_ret_misuse_props u_core_call_ret_misuse_props (
     .clk                 (clk),
+    .exec_commit(exec_commit),
+    .thr_start(thr_start),
+    .cur(cur),
+    .resuming(resuming),
+    .pending_lx_tid(pending_lx_tid),
+    .run_q(run_q),
+    .park_q(park_q),
+    .rdy_q(rdy_q),
     .rst_n               (rst_n),
     .mem_addr            (mem_addr),
     .mem_rdata           (mem_rdata),

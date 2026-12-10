@@ -87,6 +87,27 @@ the brief.
   synchronizer margin per edge). Verified by `test/test_spi_target.py`
   against an independent mode-0 controller model, which also measures
   that limit (exact at 14, fails at 13).
+- `protocols/i2c_uart_bridge.asm` -- two protocols at once on the two
+  hardware threads (docs/threads.md): thread 1 is the I2C target below,
+  rewritten with ISA v2 (`STOREX` replaces its 32-instruction register
+  compare chain, `ANDI` its "mod 8"), and also appends each written byte
+  to a 16-byte ring in data memory; thread 0 sends the ring out of a
+  57600-baud UART on pin 2. Verified by `test/test_i2c_uart_bridge.py`:
+  the I2C controller model below checks the target every cycle while an
+  independent UART receiver decodes pin 2, at 100 and 400 kHz, with the
+  I2C bus kept busy while the UART is still sending; worst UART edge 7%
+  of a bit from the ideal grid (limit 10%).
+- `protocols/lin_responder.asm` -- LIN 2.x responder (slave) node,
+  19200 baud, TX/RX on pins 2/3 to a LIN transceiver: break detection
+  (>= 11 dominant bits), sync, protected identifier, enhanced checksum;
+  subscribes to ID 0x10 (2 bytes, kept only if the checksum is right)
+  and publishes them on ID 0x11; other IDs are ignored. Written from the
+  LIN spec after the ISA was fixed (77 words). Verified by
+  `test/test_lin_responder.py` against a commander model on a wired-AND
+  bus, with parity and checksum computed from the spec: publish,
+  subscribe, a bad checksum dropped, a foreign ID ignored, and a foreign
+  frame whose data imitates a header (a 0x00 byte must not count as a
+  break).
 - `protocols/i2c_target.asm` -- I2C target (peripheral) at 7-bit
   address 0x42, 100 and 400 kHz: an 8-register device. A write's first
   data byte sets the register pointer, further bytes are written from

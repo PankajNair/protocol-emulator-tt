@@ -35,6 +35,7 @@ OPCODE_NAMES = {
     asm.OP_LOOP: "LOOP", asm.OP_CMP: "CMP", asm.OP_LOADX: "LOADX",
     asm.OP_XOR: "XOR", asm.OP_ADD: "ADD",
     asm.OP_RR: "RR", asm.OP_ALUI: "ALUI", asm.OP_ALUI2: "ALUI2", asm.OP_CMPI: "CMPI",
+    asm.OP_THREAD: "THREAD",
 }
 RR_NAMES = {asm.RR_AND: "AND", asm.RR_OR: "OR", asm.RR_SUB: "SUB", asm.RR_MOV: "MOV",
             asm.RR_STOREX: "STOREX", asm.RR_JR: "JR"}
@@ -67,7 +68,8 @@ def _regs_read(d: dict) -> set[int]:
 
 
 def _is_illegal(d: dict) -> bool:
-    return d["opcode"] > asm.OP_CMPI or (d["opcode"] == asm.OP_RR and d["rr_fn"] not in RR_NAMES)
+    return (d["opcode"] > asm.OP_THREAD or (d["opcode"] == asm.OP_RR and d["rr_fn"] not in RR_NAMES)
+            or (d["opcode"] == asm.OP_THREAD and d["cond"] == 0b11))
 
 
 class SeqCoverage:

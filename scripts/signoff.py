@@ -7,6 +7,7 @@ gate fails.
 
 Gates:
   directed      make -C test -B            directed, protocol firmware end to end, host library
+  threads_random  two-thread random programs, every commit matches golden_threads.py (100 seeds)
   slow_protocols make -C test slow         protocol tests too slow to rerun per mutant (NEC IR, CAN TX/RX)
   pytest        golden-model self-check + assembler unit tests pass
   board         make -C test board          loopback, two-chip link, I2C, SPI pass
@@ -162,6 +163,8 @@ def main() -> int:
         ("pytest", lambda: gate_pytest(300)),
         ("spec", lambda: gate_cocotb("make -C test spec", 900)),
         ("slow_protocols", lambda: gate_cocotb("make -C test slow", 900)),
+        # two hardware threads: every commit replayed on golden_threads.py
+        ("threads_random", lambda: gate_cocotb("make -C test threads SEEDS=100", 1800)),
         ("board", lambda: gate_cocotb("make -C test board", 1800)),
         ("cov_default", lambda: gate_coverage("", 100, 1800)),
         *[(f"cov_{p}", (lambda p=p: gate_coverage(p, 50, 1800))) for p in PROFILES],

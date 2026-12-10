@@ -1,7 +1,7 @@
 """Black-box spec-conformance suite for protocol-emulator-tt.
 
 Written from docs/isa.md, docs/architecture.md, docs/protocol_timing.md,
-docs/info.md and docs/serial_engine.md only, against tb.v's pins. Every expected value cites the spec
+docs/info.md, docs/serial_engine.md and docs/threads.md only, against tb.v's pins. Every expected value cites the spec
 sentence it comes from. `ASSUMPTION:` marks a reading the spec does not
 force; `AMBIGUOUS:` marks a place where the spec admits two readings (the
 test encodes the one judged intended).
@@ -1110,7 +1110,11 @@ async def test_loop_does_not_touch_flag(dut):
 
 @cocotb.test()
 async def test_halt_freezes_everything(dut):
-    """isa.md HALT: 'Freezes the FSM -- stops fetching, no further state
+    """isa.md HALT: 'Stops the thread that executes it; with the other thread
+    stopped too -- always, in a program that never uses THREAD -- this
+    freezes the FSM -- stops fetching, no further state changes.' (pass 6:
+    citation updated for threads.md; this program never executes THREAD.)
+    Earlier wording: 'Freezes the FSM -- stops fetching, no further state
     changes. All outputs (including uio_oe) hold their last-driven state;
     does not release pins or touch HOST_STATUS ... HOST_GO does not resume
     from HALT'."""
@@ -1143,18 +1147,23 @@ async def test_halt_freezes_everything(dut):
 @cocotb.test()
 async def test_reserved_opcodes_execute_as_nop(dut):
     """isa.md: 'Reserved/unused opcode encodings execute as NOP'; opcode
-    table '29-31 reserved ... Executes as NOP' (21-24 are the serial
-    engine's since 2026-11-04 and 25-28 ISA v2's since 2026-12, both tested
-    below; pass 5 narrowed RESERVED_OPS from 25-31). Each reserved opcode (with
-    all-ones and all-zeros operand bits) leaves R0-R3, the flag and the pins
-    untouched, falls through to the next word and takes 3 cycles
-    (architecture.md: NOP is 3 cycles). The sticky illegal-opcode flag is
-    not pin-visible and is not tested."""
+    table '30-31 reserved ... Executes as NOP' (21-24 are the serial
+    engine's since 2026-11-04, 25-28 ISA v2's and 29 THREAD's since 2026-12;
+    pass 5 narrowed RESERVED_OPS from 25-31, pass 6 from 29-31). THREAD
+    cond 11 is included: threads.md 'cond 11 -- illegal: NOP +
+    illegal-opcode flag' (opcode 29 with low bits 0x000 is now TSTART 0, so
+    only cond-11 words of opcode 29 are NOPs). Each encoding (all-ones and
+    all-zeros operand bits) leaves R0-R3, the flag and the pins untouched,
+    falls through to the next word and takes 3 cycles (architecture.md: NOP
+    is 3 cycles). The sticky illegal-opcode flag is not pin-visible and is
+    not tested."""
     chip = await new_chip(dut)
     fails = []
-    for op in RESERVED_OPS:
-        for low in (0x7FF, 0x000):
-            flag = (op + low) & 1
+    words = [(op, low) for op in RESERVED_OPS for low in (0x7FF, 0x000)]
+    words += [(29, 0x7FF), (29, 0x003)]   # THREAD cond 11, addr 0x1FF / 0
+    for i, (op, low) in enumerate(words):
+        if True:  # keeps the indentation of the earlier nested op/low loop
+            flag = i & 1
             a = Asm()
             a.ldi(0, 0x11); a.ldi(1, 0x22); a.ldi(2, 0x33); a.ldi(3, 0x44)
             a.set(0, 0, PP); a.delay(10)
@@ -1208,9 +1217,18 @@ def _uniform_cases():
         ("LOOP falls through", lambda a: a.ldi(1, 1), lambda a: a.loop(1, "far"), None),
         ("LOOP taken", lambda a: a.ldi(1, 2), lambda a: nopskip(a, lambda x: x.loop(1, "tgt")), None),
         ("DELAY 0", None, lambda a: a.delay(0, 0), None),
-        # isa.md: reserved range is now `29-31` (21-24 the serial engine's,
-        # 25-28 ISA v2's; pass 5 changed this case from opcode 25).
-        ("reserved 29", None, lambda a: a.raw(enc_0op(29, 0x7FF)), None),
+        # isa.md: reserved range is now `30-31` (21-24 the serial engine's,
+        # 25-28 ISA v2's, 29 THREAD's; pass 5 changed this case from opcode
+        # 25). Pass 6: 0xEFFF is opcode 29 cond 11, which threads.md makes
+        # 'illegal: NOP + illegal-opcode flag' -- still a 3-cycle NOP.
+        ("THREAD cond 11 (illegal)", None, lambda a: a.raw(enc_0op(29, 0x7FF)), None),
+        ("reserved 30", None, lambda a: a.raw(enc_0op(30, 0x000)), None),
+        # threads.md rule 1: 'One thread running: identical to a
+        # single-thread core. Every instruction takes 3 cycles'. TID writes
+        # the flag (0 here); TSTOP of the never-started thread 1 leaves one
+        # thread running.
+        ("TID", None, lambda a: a.tid(0x1FF), None),
+        ("TSTOP (other stopped)", None, lambda a: a.tstop(0x0AA), None),
         # isa.md rows 19/20 are reg-reg ops; architecture.md: 'Uniform 3
         # cycles/instruction for everything -- ... register ops, all of it'.
         ("XOR", None, lambda a: a.xor(1, 2), None),
@@ -3536,7 +3554,7 @@ async def test_pc_wraps_from_511_to_0(dut):
 # firmware-readable' and not on a pin; they are not tested.
 
 from spec_helpers import (ref_v2, enc_rrf, enc_ri_sel, V2,  # noqa: E402
-                          RR_ILLEGAL_FNS)
+                          RR_ILLEGAL_FNS, enc_branch, THREAD_OP, TILLEGAL)
 
 V2_EMIT = {
     "and": lambda a, rd, rs, y: a.and_(rd, rs),
@@ -4047,7 +4065,9 @@ async def test_v2_uniform_three_cycles(dut):
         ("CMPLTI", None, lambda a: a.cmplti(1, 0x80)),
         ("RR fn 6", None, lambda a: a.rrf(6, 1, 2)),
         ("RR fn 7 all bits", None, lambda a: a.rrf(7, 3, 3, page=1, ign=7)),
-        ("reserved 29", None, lambda a: a.raw(enc_0op(29, 0x000))),
+        # pass 6: was enc_0op(29, 0x000), which threads.md now makes
+        # 'TSTART 0' (starts thread 1 at word 0). cond 11 is the illegal NOP.
+        ("THREAD cond 11 addr 0", None, lambda a: a.raw(enc_0op(29, 0x003))),
         ("reserved 30", None, lambda a: a.raw(enc_0op(30, 0x7FF))),
         ("reserved 31", None, lambda a: a.raw(enc_0op(31, 0x555))),
     ]
@@ -4338,7 +4358,10 @@ def _nop_group_prog(encs, pre_flag):
 async def test_v2_illegal_rr_and_reserved_opcodes_are_nop(dut):
     """isa.md Reg-reg format: RR functions '6 and 7 are illegal (execute as
     NOP and set the illegal-opcode flag, like an unassigned opcode)'; row
-    29-31: 'Executes as NOP'; Undefined opcode behavior: 'execute as NOP'.
+    30-31: 'Executes as NOP'; Undefined opcode behavior: 'execute as NOP'.
+    Pass 6: opcode 29 is THREAD (threads.md); its low bits 0x000 / 0x555 /
+    0x2AA are TSTART 0 / TSTOP / TID, so only its cond-11 words ('illegal:
+    NOP + illegal-opcode flag') stay in the NOP group.
     Each group runs back to back between two marker SETs: no register
     change (R0..R3 = 0x11/0x22/0x33/0x44 read out), flag preserved (both
     polarities), no data-memory write (sentinels at 512 + each register
@@ -4349,8 +4372,9 @@ async def test_v2_illegal_rr_and_reserved_opcodes_are_nop(dut):
     g1 = [enc_rrf(rd, rs, fn, page, ign) for fn in RR_ILLEGAL_FNS
           for (rd, rs, page, ign) in ((0, 1, 0, 0), (3, 2, 1, 7), (1, 1, 0, 5), (2, 0, 1, 2))]
     g2 = [enc_0op(op, low) for op in RESERVED_OPS for low in (0x7FF, 0x000, 0x555, 0x2AA)]
+    g2 += [enc_branch(THREAD_OP, addr, TILLEGAL) for addr in (0x1FF, 0x000, 0x155, 0x0AA)]
     fails = []
-    for name, encs in (("RR fn 6/7", g1), ("opcodes 29-31", g2)):
+    for name, encs in (("RR fn 6/7", g1), ("opcodes 30-31 + THREAD cond 11", g2)):
         for pre in (0, 1):
             await chip.run(_nop_group_prog(encs, pre))
             await chip.wait_drive(0, "0", 2000)
@@ -4509,3 +4533,1012 @@ async def test_v1_reg_reg_ops_ignore_function_bits(dut):
     await chip.run(a)
     got = await chip.host_read_n(7)
     assert got == [0x11, 0x33, 0x33, 0xCC, 0x21, 0x2C, 0x05], f"{[hex(x) for x in got]}"
+
+
+# ===========================================================================
+# Two hardware threads (docs/threads.md; isa.md rows 1 HALT and 29 THREAD)
+# -- spec-conformance pass 6
+# ===========================================================================
+# Spec text these tests rely on (threads.md unless noted):
+#  * 'After reset and boot, thread 0 runs from word 0 and thread 1 is
+#    stopped.' 'HALT stops the thread that executes it. The other thread, if
+#    running, carries on. With both stopped nothing executes any more ... a
+#    stopped thread can be restarted only by the other thread's TSTART (or
+#    by reset).'
+#  * THREAD (29), branch format: cond 00 TSTART addr ('its PC = addr, its
+#    return stack emptied (count 0; entries unchanged), any blocking
+#    instruction it was parked in abandoned. Its R0-R3, flag and timer keep
+#    their values. Works whether it was stopped or running.'); 01 TSTOP
+#    ('the other thread stops, abandoning any parked instruction. addr
+#    ignored'); 10 TID ('flag = the executing thread's number (0 or 1). addr
+#    ignored'); 11 illegal: NOP + illegal-opcode flag.
+#  * 'An abandoned instruction has no effect at all: no register, flag, byte
+#    taken from the serial engine or byte queued to it.'
+#  * Per thread: PC, R0-R3, the flag, the return stack, the countdown timer.
+#    Shared: memory, protocol pins and their drive modes, uo_out, the serial
+#    engine, HOST_STATUS/HOST_ERROR.
+#  * Scheduling rules 1-6 and 'What this means for pin timing'.
+#
+# Timing convention (as in the rest of this file): cycle c is the clock
+# period that ends at the rising edge just before falling edge c; a SET that
+# commits in cycle c is first seen at falling edge c (both marker edges have
+# the same output latency, so distances between them are exact). An input
+# changed just after falling edge t is first visible to a WAIT in cycle t+3
+# (architecture.md: 'Edges 1 and 2 load the two synchronizer flops, and WAIT
+# leaves EXECUTE at edge 3'; threads.md rule 4: a parked WAIT reads 'the same
+# synchronized level a running WAIT reads').
+#
+# 'Busy' other thread = an endless NOP/JMP loop: always ready, every
+# instruction 3 cycles. With it, rules 2/3/5/6 fix every cycle except one
+# (AMBIGUOUS, see spec_helpers.busy_finish): whether a condition latched in
+# cycle X is visible at an instruction boundary in that same cycle X. Where
+# that matters the test accepts both values; everywhere else it is exact.
+
+from spec_helpers import TSTART, TSTOP, TID, busy_finish  # noqa: E402,F401
+
+
+def spin_nops(a, lbl):
+    """Busy thread body: always ready, 3-cycle instructions only."""
+    a.label(lbl)
+    a.nop()
+    a.jmp(lbl)
+
+
+def poll_mem_nonzero(a, reg, off):
+    """Loop until data[off] != 0 (CMPI flag = equal; BEQ = flag set)."""
+    lbl = a.fresh()
+    a.label(lbl)
+    a.load(reg, off)
+    a.cmpi(reg, 0)
+    a.beq(lbl)
+
+
+def pulses(chip, b):
+    """(rise cycle, width) of every high pulse of uio[b] since mark()."""
+    out, r = [], None
+    for c, st in chip.pin_edges(b):
+        if st == "1":
+            r = c
+        elif r is not None:
+            out.append((r, c - r))
+            r = None
+    return out
+
+
+async def assert_frozen(chip, cycles_each=100, what="both threads stopped"):
+    """isa.md HALT: 'freezes the FSM -- stops fetching, no further state
+    changes ... HOST_GO does not resume from HALT'."""
+    snap = (chip.s_uo, chip.s_oe, chip.s_out)
+    for i in range(6):
+        chip.set_ext(PIN_GO, i & 1)
+        chip.set_ui(0x5A ^ i)
+        chip.set_ext(7, i & 1)
+        for _ in range(cycles_each):
+            await chip.clk()
+            assert (chip.s_uo, chip.s_oe, chip.s_out) == snap, \
+                f"state changed with {what}: {snap} -> {(chip.s_uo, chip.s_oe, chip.s_out)}"
+    chip.set_ext(PIN_GO, 0)
+
+
+def fw_regs_flag_report(a, save):
+    """Report R0, R1, R2, R3, flag (5 host reads) without disturbing R0-R3
+    (R3 is stashed at data[save]; the flag goes to data[save+1] BEFORE any
+    WAIT, since 'Every WAIT writes the shared flag' and fw_send WAITs)."""
+    a.store(3, save)
+    fw_store_flag(a, 3, save + 1)
+    a.load(3, save)
+    for r in range(4):
+        fw_send(a, r)
+    a.load(3, save + 1)
+    fw_send(a, 3)
+    a.load(3, save)
+
+
+# ---------------------------------------------------------------- semantics
+@cocotb.test()
+async def test_thr_tid_and_shared_subroutine(dut):
+    """threads.md TID: 'flag = the executing thread's number (0 or 1). addr
+    ignored. Lets one subroutine serve both threads.' Thread 0: flag preset
+    1, TID (addr 0x1FF) -> 0. Thread 1: flag preset 0, TID (addr 0x0AA) ->
+    1. Both CALL one subroutine that picks 0x40 + TID. Report: [T0 TID flag,
+    T1 TID flag, T0 result, T1 result] = [0, 1, 0x40, 0x41]. Data memory is
+    shared ('Threads talk through data memory')."""
+    chip = await new_chip(dut)
+    a = Asm()
+    a.cmp(0, 0)                    # flag 1
+    a.tid(0x1FF)                   # flag 0, no jump
+    fw_store_flag(a, 1, 0x50)
+    a.tstart("t1")
+    a.cmp(0, 0)                    # flag 1 again: 'who' must overwrite it
+    a.call("who")
+    a.store(0, 0x52)
+    poll_mem_nonzero(a, 1, 0x53)
+    fw_report(a, 4, base=0x50)
+    a.halt()
+    a.label("who")
+    a.ldi(0, 0x40)
+    a.tid()
+    a.beq("who1")
+    a.ret()
+    a.label("who1")
+    a.ldi(0, 0x41)
+    a.ret()
+    a.label("t1")
+    a.ldi(0, 1)
+    a.cmp(0, 1)                    # thread 1's R1 = 0 -> flag 0
+    a.tid(0x0AA)                   # flag 1, no jump
+    fw_store_flag(a, 1, 0x51)
+    a.ldi(0, 1)
+    a.cmp(0, 2)                    # flag 0 before the CALL
+    a.call("who")
+    a.store(0, 0x53)
+    a.halt()
+    await chip.run(a, data=[0] * 256)
+    got = await chip.host_read_n(4)
+    assert got == [0, 1, 0x40, 0x41], \
+        f"[T0 TID flag, T1 TID flag, T0 who, T1 who] = {[hex(x) for x in got]}, spec [0, 1, 0x40, 0x41]"
+
+
+@cocotb.test()
+async def test_thr_registers_and_flag_private_kept_across_restart(dut):
+    """threads.md: 'Registers are not shared: thread 1's R0 is a different
+    register from thread 0's R0'; the flag is per thread; TSTART: 'Its
+    R0-R3, flag and timer keep their values. Works whether it was stopped
+    or running'; HALT stops only the executing thread, which 'can be
+    restarted only by the other thread's TSTART'.
+    Phase 1 (T0): R0-R3 = 0x10-0x13, flag 1, TSTART T1, HALT.
+    Phase 2 (T1): reports its R0-R3 and flag = 0,0,0,0,0, loads 0xA0-0xA3,
+    TSTARTs the HALTed T0 at t0b, HALT.
+    Phase 3 (T0): reports 0x10-0x13, flag 1 (kept across HALT+restart, not
+    T1's 0), sets flag 1 again, TSTARTs the HALTed T1 at t1b, HALT.
+    Phase 4 (T1): reports 0xA0-0xA3 (kept) and flag 0 (its own, not T0's 1).
+    ASSUMPTION: thread 1's registers and flag are 0 after reset (isa.md
+    'Reset value: all registers 0'; architecture.md 'flag=0'; threads.md
+    does not restate it for thread 1)."""
+    chip = await new_chip(dut)
+    a = Asm()
+    for r in range(4):
+        a.ldi(r, 0x10 + r)
+    a.cmp(0, 0)
+    a.tstart("t1")
+    a.halt()
+    a.label("t0b")
+    fw_regs_flag_report(a, 0x60)
+    a.cmp(0, 0)                    # T0 flag 1 again (its WAITs cleared it)
+    a.tstart("t1b")
+    a.halt()
+    a.label("t1")
+    fw_regs_flag_report(a, 0x62)
+    for r in range(4):
+        a.ldi(r, 0xA0 + r)
+    a.tstart("t0b")
+    a.halt()
+    a.label("t1b")
+    fw_regs_flag_report(a, 0x62)
+    a.halt()
+    await chip.run(a, data=[0] * 256)
+    got = await chip.host_read_n(15)
+    exp = [0, 0, 0, 0, 0, 0x10, 0x11, 0x12, 0x13, 1, 0xA0, 0xA1, 0xA2, 0xA3, 0]
+    assert got == exp, (f"[T1 R0-R3 flag | T0 R0-R3 flag | T1 R0-R3 flag] = "
+                        f"{[hex(x) for x in got]}, spec {[hex(x) for x in exp]}")
+
+
+@cocotb.test()
+async def test_thr_return_stacks_private_tstart_keeps_entries(dut):
+    """threads.md: the return stack is per thread; TSTART empties the other
+    thread's stack '(count 0; entries unchanged)'. isa.md: an orphan RET
+    'jumps to the top entry and shifts the entries up'. T1: CALL s1 -> CALL
+    s2 -> HALT (entries A2, A1). T0, itself inside CALL s0, TSTARTs T1 at a
+    bare RET: it must go to A2 (writes 0xB2), whose RET goes to A1 (writes
+    0xB1). T0's own RET then returns to A0 (writes 0xA0), untouched by T1's
+    pushes. The count reset is not pin-visible (only the debug flag reads
+    it)."""
+    chip = await new_chip(dut)
+    a = Asm()
+    a.tstart("t1")
+    a.call("s0")
+    a.ldi(0, 0xA0); a.store(0, 0x70)             # A0
+    fw_report(a, 4, base=0x70)
+    a.halt()
+    a.label("s0")
+    poll_mem_nonzero(a, 1, 0x73)                 # T1 halted inside s2
+    a.tstart("r1")
+    poll_mem_nonzero(a, 1, 0x72)
+    a.ret()
+    a.label("t1")
+    a.call("s1")
+    a.ldi(0, 0xB1); a.store(0, 0x72); a.halt()   # A1
+    a.label("s1")
+    a.call("s2")
+    a.ldi(0, 0xB2); a.store(0, 0x71); a.ret()    # A2
+    a.label("s2")
+    a.ldi(0, 1); a.store(0, 0x73); a.halt()
+    a.label("r1")
+    a.ret()
+    await chip.run(a, data=[0] * 256)
+    got = await chip.host_read_n(4)
+    assert got == [0xA0, 0xB2, 0xB1, 0x01], \
+        f"[T0 RET, T1 RET->A2, A2 RET->A1, sync] = {[hex(x) for x in got]}, spec [a0, b2, b1, 01]"
+
+
+@cocotb.test()
+async def test_thr_tstart_running_thread_into_data_region(dut):
+    """threads.md TSTART: 'the other thread runs from word addr: its PC =
+    addr ... Works whether it was stopped or running'; registers kept;
+    addr(9) reaches words 256-511 (isa.md Branch format). T1 spins toggling
+    pin 1 with R1 = 0x5A; T0 TSTARTs it at word 300, where it stores R1 to a
+    mailbox and OUTs 0xC3. T0 then OUTs the mailbox: uo = [0xC3, 0x5A]; pin
+    1 stops toggling."""
+    chip = await new_chip(dut)
+    a = Asm()
+    a.tstart("t1")
+    a.ldi(1, 40)
+    a.label("w")
+    a.loop(1, "w")
+    a.tstart(300)
+    poll_mem_nonzero(a, 1, 0x40)
+    a.load(2, 0x40)
+    a.out(2)
+    a.halt()
+    a.label("t1")
+    a.ldi(1, 0x5A)
+    a.set(1, 0, PP)
+    a.label("l1")
+    a.set(1, 1, KEEP)
+    a.set(1, 0, KEEP)
+    a.jmp("l1")
+    a.org(300)
+    a.store(1, 0x40)
+    a.ldi(0, 0xC3)
+    a.out(0)
+    a.halt()
+    # mailbox data[0x40] = byte 576 = word 288: inside the zero (NOP) padding
+    # before word 300, so it starts at 0.
+    await chip.run(a)
+    hist = await chip.wait_uo(2, timeout=3000, settle=10)
+    assert hist == [0xC3, 0x5A], f"uo {[hex(x) for x in hist]}, spec [c3, 5a]"
+    t_c3 = next(c for c, v in chip.uo_edges() if v == 0xC3)
+    await chip.clk(400)
+    p1 = pulses(chip, 1)
+    assert len(p1) >= 4, f"thread 1 never toggled pin 1 before the restart: {p1}"
+    late = [c for c, _ in chip.pin_edges(1) if c > t_c3 + 20]
+    assert not late, f"pin 1 still toggling after TSTART moved thread 1: edges at {late[:5]}"
+
+
+@cocotb.test()
+async def test_thr_tstart_abandons_parked_wait_and_delay(dut):
+    """threads.md TSTART: 'any blocking instruction it was parked in
+    abandoned. Its R0-R3, flag and timer keep their values'; 'An abandoned
+    instruction has no effect at all: no register, flag ...'; rule 3: a
+    blocking instruction 'while the other thread is ready parks'.
+    T0: flag 1, WAIT p1,1 (unbounded; parks: T1 is busy counting). T1
+    TSTARTs T0 at t0b: T0 reports its flag = 1 (the WAIT, which would have
+    written 0, had no effect) -> OUT 0x31. T0 then TSTARTs the HALTed T1 and
+    parks in a DELAY of 31<<15 (~1M cycles); T1 TSTARTs T0 at t0c after ~30
+    instructions -> 0x42 well before the DELAY could end. Raising pin 1
+    afterwards does nothing (the WAIT is gone); pin 7 then releases t0c's
+    own WAIT -> 0x43. 0xEE/0xEF would mean an abandoned instruction
+    completed."""
+    chip = await new_chip(dut)
+    a = Asm()
+    a.tstart("t1")
+    a.cmp(0, 0)
+    a.wait(1, 1)
+    a.ldi(3, 0xEE); a.out(3); a.halt()
+    a.label("t0b")
+    fw_out_flag(a, 3, 0x30)
+    a.tstart("t1c")
+    a.delay(31, 3)
+    a.ldi(3, 0xEF); a.out(3); a.halt()
+    a.label("t0c")
+    a.ldi(3, 0x42); a.out(3)
+    a.wait(7, 1)
+    a.ldi(3, 0x43); a.out(3); a.halt()
+    a.label("t1")
+    a.ldi(1, 60)
+    a.label("l1")
+    a.loop(1, "l1")
+    a.tstart("t0b")
+    a.halt()
+    a.label("t1c")
+    a.ldi(1, 30)
+    a.label("l2")
+    a.loop(1, "l2")
+    a.tstart("t0c")
+    a.halt()
+    await chip.run(a)
+    hist = await chip.wait_uo(2, timeout=3000, settle=20)
+    assert hist == [0x31, 0x42], (f"uo {[hex(x) for x in hist]}: spec [31 (flag kept, abandoned "
+                                  f"WAIT wrote nothing), 42 (parked DELAY abandoned)]")
+    chip.set_ext(1, 1)
+    await chip.clk(300)
+    assert chip.uo_hist() == [0x31, 0x42], f"abandoned WAIT acted on its pin: {chip.uo_hist()}"
+    chip.set_ext(7, 1)
+    assert await chip.wait_uo(3, timeout=500, settle=20) == [0x31, 0x42, 0x43]
+
+
+@cocotb.test()
+async def test_thr_tstop_running_and_parked(dut):
+    """threads.md TSTOP: 'the other thread stops, abandoning any parked
+    instruction. addr ignored.' Rule 1: with one thread running, 'Every
+    instruction takes 3 cycles'. TSTART after TSTOP restarts it at the new
+    addr.
+      * T1 toggles pin 1 forever; T0 TSTOPs it (addr 0x1FF): no pin-1 edge
+        after T0's next marker, and T0's SET/NOP/SET pulse is 6 cycles.
+      * T1 drives pin 2 high and parks in DELAY 300 before driving it low;
+        T0 TSTOPs it ~180 cycles in and waits 400: pin 2 never falls.
+      * T0 TSTARTs T1 at t1b (drives pin 3 high): it runs from there."""
+    chip = await new_chip(dut)
+    a = Asm()
+    a.set(0, 0, PP)
+    a.tstart("t1")
+    a.ldi(1, 40)
+    a.label("w1")
+    a.loop(1, "w1")
+    a.tstop(0x1FF)
+    a.set(0, 1, KEEP)
+    a.nop()
+    a.set(0, 0, KEEP)
+    a.tstart("t1d")
+    a.ldi(1, 30)
+    a.label("w2")
+    a.loop(1, "w2")
+    a.tstop()
+    a.delay(400)
+    a.tstart("t1b")
+    a.delay(50)
+    a.ldi(0, 0x77); a.out(0); a.halt()
+    a.label("t1")
+    a.set(1, 0, PP)
+    a.label("l1")
+    a.set(1, 1, KEEP)
+    a.set(1, 0, KEEP)
+    a.jmp("l1")
+    a.label("t1d")
+    a.set(2, 1, PP)
+    a.delay(300)
+    a.set(2, 0, KEEP)
+    a.halt()
+    a.label("t1b")
+    a.set(3, 1, PP)
+    a.halt()
+    await chip.run(a)
+    assert await chip.wait_uo(1, timeout=4000, settle=50) == [0x77]
+    p0 = pulses(chip, 0)
+    assert [w for _, w in p0] == [6], f"T0 marker pulses {p0}: spec one pulse of 6 (single-thread)"
+    r0 = p0[0][0]
+    e1 = chip.pin_edges(1)
+    assert len(e1) >= 6, f"thread 1 did not toggle pin 1 before TSTOP: {e1}"
+    assert all(c < r0 for c, _ in e1), f"pin 1 edges after TSTOP: {[c for c, _ in e1 if c >= r0]}"
+    assert chip.pin_hist(2, 1) == ["Z", "1"], \
+        f"pin 2 {chip.pin_hist(2, 1)}: spec stays 1 (parked DELAY abandoned, SET low never runs)"
+    assert chip.pin_hist(3, 1) == ["Z", "1"], f"pin 3 {chip.pin_hist(3, 1)}: TSTART after TSTOP"
+
+
+@cocotb.test()
+async def test_thr_halt_stops_one_thread_chip_freezes_when_both(dut):
+    """threads.md: 'HALT stops the thread that executes it. The other
+    thread, if running, carries on. With both stopped nothing executes any
+    more, exactly as HALT on a single-thread core'. Rules 1/2: T1's pin-1
+    pulse (SET 1 / SET 0) is 6 cycles while T0 is busy and 3 once T0 has
+    HALTed. When T1 HALTs too, every output holds and HOST_GO, ui_in and
+    pin 7 changes do nothing (isa.md HALT)."""
+    chip = await new_chip(dut)
+    a = Asm()
+    a.set(0, 0, PP)
+    a.tstart("t1")
+    a.ldi(1, 40)
+    a.label("w")
+    a.loop(1, "w")
+    a.set(0, 1, KEEP)
+    a.halt()
+    a.set(0, 0, KEEP)              # never runs
+    a.halt()
+    a.label("t1")
+    a.set(1, 0, PP)
+    a.ldi(1, 150)
+    a.label("l1")
+    a.set(1, 1, KEEP)
+    a.set(1, 0, KEEP)
+    a.loop(1, "l1")
+    a.ldi(2, 0x5A); a.out(2)
+    a.halt()
+    a.set(1, 1, KEEP)              # never runs
+    await chip.run(a)
+    assert await chip.wait_uo(1, timeout=4000, settle=30) == [0x5A]
+    h = [c for c, s in chip.pin_edges(0) if s == "1"][0]
+    p1 = pulses(chip, 1)
+    before = [w for r, w in p1 if r < h - 12]
+    after = [w for r, w in p1 if r > h + 12]
+    assert len(before) >= 5 and set(before) == {6}, f"T1 pulses while T0 busy: {before}, spec 6"
+    assert len(after) >= 100 and set(after) == {3}, \
+        f"T1 pulses after T0 HALTed: {sorted(set(after))} (n={len(after)}), spec 3 and T1 carries on"
+    assert len(p1) == 150, f"T1 made {len(p1)} pulses, spec 150"
+    assert chip.drive(0) == "1", "T0's pin changed after its HALT"
+    await assert_frozen(chip)
+
+
+@cocotb.test()
+async def test_thr_cond11_is_nop_with_other_running(dut):
+    """threads.md THREAD cond 11: 'illegal: NOP + illegal-opcode flag'.
+    With T1 running (toggling pin 1) T0 executes cond-11 words whose addr is
+    a trap (SET pin 3 / OUT 0xEE): no jump, the flag is preserved in both
+    polarities (0x31, 0x40), T1 is neither stopped nor restarted (pin 1
+    keeps toggling after T0 HALTs; pin 3 never driven). Thread 1 is still
+    stopped after a cond-11 word executed with it stopped (pin 3 stays Z)."""
+    chip = await new_chip(dut)
+    a = Asm()
+    a.thread(TILLEGAL, "trap")     # thread 1 stopped: must not start it
+    a.delay(60)
+    a.tstart("t1")
+    a.ldi(1, 10)
+    a.label("w")
+    a.loop(1, "w")
+    a.cmp(0, 0)
+    a.thread(TILLEGAL, "trap")
+    fw_out_flag(a, 2, 0x30)
+    a.ldi(0, 1)
+    a.cmp(0, 1)
+    a.thread(TILLEGAL, "trap")
+    a.thread(TILLEGAL, 0)
+    fw_out_flag(a, 2, 0x40)
+    a.halt()
+    a.label("trap")
+    a.set(3, 1, PP)
+    a.ldi(0, 0xEE); a.out(0)
+    a.halt()
+    a.label("t1")
+    a.set(1, 0, PP)
+    a.label("l1")
+    a.set(1, 1, KEEP)
+    a.set(1, 0, KEEP)
+    a.jmp("l1")
+    await chip.run(a)
+    hist = await chip.wait_uo(2, timeout=2000, settle=10)
+    t40 = chip.cycle
+    await chip.clk(300)
+    assert hist == [0x31, 0x40] and chip.uo_hist() == [0x31, 0x40], \
+        f"uo {chip.uo_hist()}: spec [31, 40] (flag preserved, no jump)"
+    assert chip.pin_hist(3, 1) == ["Z"], f"pin 3 {chip.pin_hist(3, 1)}: cond 11 jumped or started a thread at the trap"
+    late = [c for c, _ in chip.pin_edges(1) if c > t40]
+    assert len(late) >= 20, f"thread 1 stopped by cond 11 (pin-1 edges after: {len(late)})"
+
+
+@cocotb.test()
+async def test_thr_shared_memory_pins_modes_uo(dut):
+    """threads.md Shared: 'program and data memory', 'protocol pins, their
+    sticky drive modes, uo_out'. T0 writes 0x3C to a mailbox; T1 LOADs and
+    OUTs it (uo 0x3C), configures pin 2 open-drain low, writes 0xC3 back.
+    T0 reads pin 2 (INB -> 0, T1's drive), SET pin 2 KEEP 1 (open-drain:
+    release, using T1's mode), reads it (1, pull-up), OUTs 0xC3 and the two
+    INB results, then SET KEEP 0 (drive low again).
+    uo = [3C, C3, FE, 01]; pin 2 = Z, 0, Z, 0."""
+    chip = await new_chip(dut)
+    a = Asm()
+    a.ldi(0, 0x3C); a.store(0, 0x40)
+    a.tstart("t1")
+    poll_mem_nonzero(a, 1, 0x41)
+    a.ldi(3, 0xFF)
+    a.inb(3, 2, 0)                 # pin 2 driven low by T1 -> 0xFE
+    a.set(2, 1, KEEP)              # T1's open-drain mode -> release
+    a.delay(20)
+    a.ldi(1, 0)
+    a.inb(1, 2, 0)                 # pulled up -> 0x01
+    a.load(2, 0x41); a.out(2)
+    a.out(3)
+    a.out(1)
+    a.delay(10)
+    a.set(2, 0, KEEP)
+    a.halt()
+    a.label("t1")
+    a.load(1, 0x40); a.out(1)
+    a.set(2, 0, OD)
+    a.delay(20)
+    a.xori(1, 0xFF); a.store(1, 0x41)
+    a.halt()
+    await chip.run(a, data=[0] * 256, ext={2: 1})
+    hist = await chip.wait_uo(4, timeout=3000, settle=30)
+    assert hist == [0x3C, 0xC3, 0xFE, 0x01], f"uo {[hex(x) for x in hist]}, spec [3c, c3, fe, 01]"
+    assert chip.pin_hist(2) == ["Z", "0", "Z", "0"], f"pin 2 {chip.pin_hist(2)}: spec Z,0,Z,0"
+
+
+@cocotb.test()
+async def test_thr_load_writeback_goes_to_own_thread(dut):
+    """threads.md: 'Registers are not shared'; architecture.md: LOAD/LOADX
+    writeback 'trails by exactly 1 cycle, into the following instruction's
+    FETCH_LO' -- which, with both threads ready (rule 2, strict
+    alternation), is the other thread's FETCH_LO. Both threads loop LOAD R0
+    / CMPI / BNE / LOADX R2 / CMPI / BNE with different data (T0 expects
+    0x55/0x66, T1 0xAA/0x99), loop bodies of 7 and 8 instructions so every
+    pairing occurs. Any writeback into the wrong thread's R0/R2 fails a
+    check. uo = [0x01] (both passed); 0xE0 / 0xE1 = T0 / T1 saw a foreign
+    value."""
+    chip = await new_chip(dut)
+    data = [0] * 256
+    data[0x20], data[0x21], data[0x22], data[0x23] = 0xAA, 0x55, 0x66, 0x99
+    a = Asm()
+    a.tstart("t1")
+    a.ldi(1, 60); a.ldi(3, 0x22)
+    a.label("l0")
+    a.load(0, 0x21); a.cmpi(0, 0x55); a.bne("bad0")
+    a.loadx(2, 3); a.cmpi(2, 0x66); a.bne("bad0")
+    a.loop(1, "l0")
+    poll_mem_nonzero(a, 1, 0x30)
+    a.load(0, 0x30); a.out(0); a.halt()
+    a.label("bad0")
+    a.ldi(0, 0xE0); a.out(0); a.halt()
+    a.label("t1")
+    a.ldi(1, 70); a.ldi(3, 0x23)
+    a.label("l1")
+    a.load(0, 0x20); a.cmpi(0, 0xAA); a.bne("bad1")
+    a.loadx(2, 3); a.cmpi(2, 0x99); a.bne("bad1")
+    a.nop()
+    a.loop(1, "l1")
+    a.ldi(0, 0x01); a.store(0, 0x30); a.halt()
+    a.label("bad1")
+    a.ldi(0, 0xE1); a.store(0, 0x30); a.halt()
+    await chip.run(a, data=data)
+    hist = await chip.wait_uo(1, timeout=8000, settle=20)
+    assert hist == [0x01], f"uo {[hex(x) for x in hist]}: spec [01] (e0/e1: LOAD landed in the other thread)"
+
+
+@cocotb.test()
+async def test_thr_reset_stops_thread1(dut):
+    """threads.md: 'After reset and boot, thread 0 runs from word 0 and
+    thread 1 is stopped'; a stopped thread restarts only by TSTART 'or by
+    reset'. Run a program with T1 toggling pin 1, reset mid-run, boot an
+    image without THREAD where every word except T0's 6 (program region and
+    data region alike) is SET pin 3 push-pull high. Thread 1 running
+    anywhere would drive pin 3 (or disturb pin 0). T0's SET/NOP/SET pulse
+    is exactly 6 (single-thread timing) and pin 1/3 stay Z."""
+    chip = await new_chip(dut)
+    a = Asm()
+    a.set(0, 0, PP)
+    a.tstart("t1")
+    spin_nops(a, "s0")
+    a.label("t1")
+    a.set(1, 0, PP)
+    a.label("l1")
+    a.set(1, 1, KEEP)
+    a.set(1, 0, KEEP)
+    a.jmp("l1")
+    await chip.run(a)
+    await chip.clk(300)
+    assert len(pulses(chip, 1)) > 5, "setup: thread 1 not toggling before the reset"
+    trap = Asm(); trap.set(3, 1, PP)
+    tw = trap.words()[0]
+    b = Asm()
+    b.set(0, 0, PP)
+    b.delay(10)
+    b.set(0, 1, KEEP)
+    b.nop()
+    b.set(0, 0, KEEP)
+    b.halt()
+    while b.here() < 256:
+        b.raw(tw)
+    await chip.run(b, data=[tw & 0xFF, tw >> 8] * 256)
+    await chip.clk(600)
+    assert chip.pin_hist(0, 1) == ["Z", "0", "1", "0"], f"pin 0 {chip.pin_hist(0, 1)}"
+    assert [w for _, w in pulses(chip, 0)] == [6], f"pulse {pulses(chip, 0)}: spec 6"
+    assert chip.pin_hist(3, 1) == ["Z"], "pin 3 driven: thread 1 ran after reset"
+    assert chip.pin_hist(1, 1) == ["Z"], "pin 1 driven after reset"
+
+
+# ------------------------------------------------------------------- timing
+@cocotb.test()
+async def test_thr_strict_alternation_six_cycles(dut):
+    """threads.md rule 2: 'Both ready: strict alternation, one instruction
+    each. Each thread then runs one instruction every 6 cycles.' Pin timing:
+    'every one of the n instructions is followed or preceded by one of the
+    other thread's, so the interval grows by 3 cycles per instruction'.
+    T0 loops SET1 SET0 SET1 NOP SET0 JMP on pin 0; T1 loops SET1 SET0 JMP on
+    pin 1. Pin 0 pulses alternate 6 and 12 wide (n = 1, 2) with low gaps 6
+    and 12; pin 1 pulses are 6 wide with 12-cycle gaps; and every pin-1 edge
+    sits 3 cycles (mod 6) from every pin-0 edge (the two threads' EXECUTE
+    cycles interleave).
+    ASSUMPTION: SET has the same output latency on pin 0 and pin 1."""
+    chip = await new_chip(dut)
+    a = Asm()
+    a.set(0, 0, PP)
+    a.tstart("t1")
+    a.label("l0")
+    a.set(0, 1, KEEP); a.set(0, 0, KEEP)
+    a.set(0, 1, KEEP); a.nop(); a.set(0, 0, KEEP)
+    a.jmp("l0")
+    a.label("t1")
+    a.set(1, 0, PP)
+    a.label("l1")
+    a.set(1, 1, KEEP); a.set(1, 0, KEEP)
+    a.jmp("l1")
+    await chip.run(a)
+    await chip.clk(800)
+    p0, p1 = pulses(chip, 0)[2:-1], pulses(chip, 1)[2:-1]
+    assert len(p0) >= 20 and len(p1) >= 20, f"too few pulses: {len(p0)}, {len(p1)}"
+    w0 = [w for _, w in p0]
+    assert all(w in (6, 12) for w in w0) and all(w0[i] != w0[i + 1] for i in range(len(w0) - 1)), \
+        f"pin 0 widths {w0}: spec alternating 6 (SET,SET) and 12 (SET,NOP,SET)"
+    g0 = [p0[i + 1][0] - (p0[i][0] + p0[i][1]) for i in range(len(p0) - 1)]
+    assert sorted(set(g0)) == [6, 12], f"pin 0 low gaps {g0}: spec 6 and 12"
+    assert {w for _, w in p1} == {6}, f"pin 1 widths {[w for _, w in p1]}: spec 6"
+    g1 = [p1[i + 1][0] - (p1[i][0] + p1[i][1]) for i in range(len(p1) - 1)]
+    assert set(g1) == {12}, f"pin 1 low gaps {g1}: spec 12 (SET0, JMP, SET1)"
+    e0 = [c for c, _ in chip.pin_edges(0)][4:]
+    e1 = [c for c, _ in chip.pin_edges(1)][4:]
+    ph0 = {(c0 - e0[0]) % 6 for c0 in e0}
+    ph1 = {(c1 - e0[0]) % 6 for c1 in e1}
+    assert ph0 == {0} and ph1 == {3}, \
+        f"edge phases mod 6 (pin 0 {ph0}, pin 1 {ph1}): spec pin 0 all 0, pin 1 all 3"
+
+
+@cocotb.test()
+async def test_thr_delay_with_busy_other_thread(dut):
+    """threads.md rules 2-6 and the worked example: 'SET high, DELAY 100,
+    SET low is 106 cycles alone, 112-116 cycles with a busy second thread';
+    in general 'between the single-thread time + 3n and + 3n + 4' (n = 2
+    here: DELAY and SET low). Exact derivation (spec_helpers.busy_finish):
+    SET high commits at e; T1's instruction e+1..e+3; DELAY's first EXECUTE
+    x0 = e+6 ('evaluated as usual'; DELAY 0 finishes there, otherwise it
+    parks and T1 runs from e+7); 'Its timer counts every cycle from its own
+    first EXECUTE cycle', so the condition holds at x0+N (the cycle a
+    single-thread core would commit it, 3+N); it resumes the cycle after the
+    first T1 commit that sees it and 'finishes ... in one EXECUTE cycle';
+    then one T1 instruction and SET low.
+    AMBIGUOUS: when x0+N is itself a T1 commit cycle (N % 3 == 0, N > 0),
+    whether the latch is visible at that boundary: both values are
+    accepted (e.g. N = 102: 115 or 118)."""
+    chip = await new_chip(dut)
+    fails = []
+    seen = {}
+    for (m, e) in [(0, 0), (1, 0), (2, 0), (3, 0), (4, 0), (5, 0), (100, 0), (101, 0),
+                   (102, 0), (1, 1), (3, 1), (1, 2)]:
+        n = delay_cycles(m, e)
+        a = Asm()
+        a.set(0, 0, PP)
+        a.tstart("t1")
+        a.delay(20)
+        a.set(0, 1, KEEP)
+        a.delay(m, e)
+        a.set(0, 0, KEEP)
+        a.halt()
+        a.label("t1")
+        spin_nops(a, "s")
+        await chip.run(a)
+        await chip.wait_drive(0, "0", 500)
+        r = await chip.wait_drive(0, "1", 500)
+        f = await chip.wait_drive(0, "0", n + 300)
+        g = f - r
+        ok = {busy_finish(6, 6 + n, sc) + 6 for sc in (True, False)}
+        single = 6 + n
+        seen[n] = g
+        if g not in ok or not single + 6 <= g <= single + 10:
+            fails.append((n, g, sorted(ok)))
+    assert not fails, f"DELAY N with a busy other thread (N, gap, spec): {fails}; all: {seen}"
+
+
+@cocotb.test()
+async def test_thr_parked_wait_outcome_latched_first_cycle(dut):
+    """threads.md rule 4: a parked WAIT's 'pin is sampled every cycle (the
+    same synchronized level a running WAIT reads) ... The first cycle its
+    condition holds (pin level reached, timer expired ...) is latched,
+    together with the outcome (for WAIT, met or timed out; condition met
+    still wins a tie). Later changes of the pin do not undo it.' Rule 5:
+    resumed, it commits 'the latched outcome'. Bound: 'once done, waits at
+    most 4 more cycles'.
+    T1 busy. T0: SET p0 high (cycle e), WAIT p1,1 timeout 25 (first EXECUTE
+    x0 = e+6, timer expires at e+31), SET p0 low, then OUT 0x11 (met, flag
+    0) or 0x22 (timed out, flag 1). Pin 1 gets a ONE-cycle pulse, visible
+    to the WAIT only in cycle C (input changed after falling edge C-3,
+    cleared one cycle later), swept C = e+4 .. e+36:
+      * C < e+6: before the WAIT -> timeout;
+      * C = e+6: met on the first EXECUTE cycle, no park, low edge e+12;
+      * e+6 < C <= e+31: met (C = e+31 is the tie: met wins) although the
+        pin is low again when the thread resumes;
+      * C > e+31: timeout.
+    Second sweep with the pin held high from C on (C = e+28 .. e+36): a
+    timeout latched at e+31 is not undone by the pin being high when the
+    thread resumes (C = e+32, e+33).
+    Low-edge time = finishing EXECUTE + 6 (spec_helpers.busy_finish);
+    AMBIGUOUS same-cycle visibility accepted both ways where it matters."""
+    chip = await new_chip(dut)
+    m = 25
+    a = Asm()
+    a.set(0, 0, PP)
+    a.tstart("t1")
+    a.delay(20)
+    a.set(0, 1, KEEP)
+    a.wait(1, 1, m, 0)
+    a.set(0, 0, KEEP)
+    a.beq("to")
+    a.ldi(0, 0x11); a.out(0); a.halt()
+    a.label("to")
+    a.ldi(0, 0x22); a.out(0); a.halt()
+    a.label("t1")
+    spin_nops(a, "s")
+    fails, res = [], []
+    runs = [(c, True) for c in range(4, 37)] + [(c, False) for c in range(28, 37)]
+    for (cc, pulse) in runs:
+        await chip.run(a)
+        await chip.wait_drive(0, "0", 500)
+        r = await chip.wait_drive(0, "1", 500)
+        while chip.cycle < r + cc - 3:
+            await chip.clk()
+        chip.set_ext(1, 1)
+        await chip.clk()
+        if pulse:
+            chip.set_ext(1, 0)
+        await chip.wait_drive(0, "0", 200)
+        f = [c for c, s in chip.pin_edges(0) if s == "0" and c > r][0] - r
+        hist = await chip.wait_uo(1, timeout=100, settle=5)
+        x0, to = 6, 6 + m
+        met = x0 <= cc <= to
+        done = cc if met else to
+        ok = {busy_finish(x0, done, sc) + 6 for sc in (True, False)}
+        exp_o = 0x11 if met else 0x22
+        res.append((cc, pulse, hex(hist[0]), f))
+        # 'at most 4 more cycles' after done, then T1's instruction and SET
+        # low (6); no park at all when done on the first EXECUTE cycle.
+        bound = f == x0 + 6 if done == x0 else done + 7 <= f <= done + 10
+        if hist != [exp_o] or f not in ok or not bound:
+            fails.append((f"C=e+{cc}", "pulse" if pulse else "held", [hex(x) for x in hist],
+                          f"low edge e+{f}", f"spec {hex(exp_o)} at e+{sorted(ok)}"))
+    assert not fails, f"parked WAIT outcome/timing mismatches: {fails}\nall: {res}"
+
+
+@cocotb.test()
+async def test_thr_holding_thread_parks_when_other_becomes_ready(dut):
+    """threads.md rule 3: 'A thread already holding EXECUTE (because the
+    other was not ready) parks the first cycle the other becomes ready';
+    rule 5: the resumed thread 'finishes the parked instruction in one
+    EXECUTE cycle'; rule 6: 'otherwise the same thread continues if it is
+    ready'.
+    T0: SET p0 high (e), DELAY 100 -- parks at x0 = e+6 (T1 is counting
+    down, ready) -- SET p0 low. T1 reaches WAIT p2,1 (never true yet) while
+    T0 is parked and not ready, so T1 holds EXECUTE. At e+106 T0's DELAY is
+    done; T1 parks the first cycle T0 is ready (e+106 or e+107), T0
+    finishes the next cycle, then SET low follows with no T1 instruction in
+    between (T1 parked): low edge at e+110 or e+111.
+    Then T0 holds a WAIT p7; the harness raises p2: T1's WAIT condition is
+    seen in cycle C = t+3 (architecture.md), T0 parks in C or C+1, T1
+    finishes in C+1 or C+2, and its next instruction SET p3 high (no T0
+    instruction in between) shows at t+7 or t+8 (single-thread: t+6).
+    AMBIGUOUS: 'the first cycle the other becomes ready' -- the latch cycle
+    itself or the cycle after; both accepted."""
+    chip = await new_chip(dut)
+    a = Asm()
+    a.set(0, 0, PP)
+    a.tstart("t1")
+    a.set(0, 1, KEEP)
+    a.delay(100)
+    a.set(0, 0, KEEP)
+    a.wait(7, 1)
+    a.ldi(0, 0x55); a.out(0); a.halt()
+    a.label("t1")
+    a.set(3, 0, PP)
+    a.ldi(1, 5)
+    a.label("l1")
+    a.loop(1, "l1")
+    a.wait(2, 1)
+    a.set(3, 1, KEEP)
+    a.ldi(0, 0x77); a.out(0); a.halt()
+    await chip.run(a)
+    await chip.wait_drive(0, "0", 500)
+    r = await chip.wait_drive(0, "1", 500)
+    f = await chip.wait_drive(0, "0", 500)
+    await chip.clk(50)
+    chip.set_ext(2, 1)
+    t = chip.cycle
+    p3 = await chip.wait_drive(3, "1", 100) - t
+    hist = await chip.wait_uo(1, timeout=200, settle=20)
+    chip.set_ext(7, 1)
+    hist = await chip.wait_uo(2, timeout=200, settle=20)
+    assert f - r in (110, 111), (f"T0 SET/DELAY 100/SET with T1 holding a WAIT: {f - r} cycles; "
+                                 f"spec 110 or 111 (106 + 3 for T1's instruction before the "
+                                 f"DELAY + 1..2)")
+    assert p3 in (7, 8), f"T1 SET after its WAIT at edge {p3}; spec 7 or 8 (T0 holding a WAIT parks)"
+    assert hist == [0x77, 0x55], f"uo {[hex(x) for x in hist]}, spec [77, 55]"
+
+
+async def _single_thread_pulses(chip, prog, n):
+    await chip.run(prog)
+    await chip.wait_until(lambda: len(pulses(chip, 0)) >= n, 3000, f"{n} marker pulses")
+    await chip.clk(20)
+    return [w for _, w in pulses(chip, 0)]
+
+
+def _pulse_suite(a):
+    """Marker pulses whose single-thread widths are known exactly
+    (architecture.md 3 cycles/instruction, DELAY 3+N, WAIT timeout 3+N,
+    LOAD 3): NOP 6, DELAY 100 106, WAIT p1 (low) timeout 9 15, LOAD 6,
+    NOP NOP 9."""
+    mids = [lambda: a.nop(), lambda: a.delay(100), lambda: a.wait(1, 1, 9, 0),
+            lambda: a.load(1, 5), lambda: (a.nop(), a.nop())]
+    for mid in mids:
+        a.set(0, 1, KEEP)
+        mid()
+        a.set(0, 0, KEEP)
+    return [6, 106, 15, 6, 9]
+
+
+@cocotb.test()
+async def test_thr_exact_timing_when_other_parked_or_stopped(dut):
+    """threads.md rule 1: 'One thread running: identical to a single-thread
+    core ... the timing in isa.md and protocol_timing.md holds exactly';
+    'Firmware written for one thread keeps its timing when the other thread
+    spends its time parked (waiting on a bus edge, a byte or a DELAY)'
+    (a parked thread is not ready, rule 3 applies only 'while the other
+    thread is ready', so T0's blocking instructions hold EXECUTE as on one
+    thread). Variants for thread 1 while T0 runs the marker suite:
+      parked in WAIT p2,1 (unbounded, pin low) / in DELAY 31<<15 / in SRX
+      (unbounded, engine off: nothing is ever received) / HALTed / stopped
+      by TSTOP while spinning / never started (T0 runs TID and TSTOP only).
+    Every variant must give exactly the single-thread widths."""
+    chip = await new_chip(dut)
+    variants = {
+        "T1 parked in WAIT": lambda a: a.wait(2, 1),
+        "T1 parked in DELAY": lambda a: a.delay(31, 3),
+        "T1 parked in SRX": lambda a: a.srx(0),
+        "T1 HALTed": lambda a: a.halt(),
+        "T1 TSTOPped": None,
+        "T1 never started": None,
+    }
+    fails = []
+    for name, t1 in variants.items():
+        a = Asm()
+        a.set(0, 0, PP)
+        if name == "T1 never started":
+            a.tid()
+            a.tstop()
+        else:
+            a.tstart("t1")
+        a.delay(40)
+        if name == "T1 TSTOPped":
+            a.tstop()
+            a.delay(10)
+        exp = _pulse_suite(a)
+        a.halt()
+        a.label("t1")
+        if t1 is None:
+            spin_nops(a, "s")
+        else:
+            t1(a)
+            a.set(3, 1, PP)          # must never run
+            a.halt()
+        got = await _single_thread_pulses(chip, a, len(exp))
+        if got != exp or chip.pin_hist(3, 1) != ["Z"]:
+            fails.append((name, got, exp, chip.pin_hist(3, 1)))
+    assert not fails, f"(variant, widths, spec, pin 3): {fails}"
+
+
+# ------------------------------------------- abandoned engine instructions
+def _srx_abandon_prog(D):
+    a = Asm()
+    fw_ser_config(a, USB_CFG)
+    a.tstart("t1")
+    a.delay(60)
+    a.set(MK, 1, PP)
+    a.delay(D)
+    a.nop(); a.nop(); a.nop()
+    a.tstop()
+    a.ldi(0, 0x5C)
+    for i in range(3):
+        a.srx(0, 31, 1)                # 992 clocks
+        fw_store_flag(a, 1, 2 * i)
+        a.store(0, 2 * i + 1)
+    a.tstart("t1r")
+    a.delay(100)
+    fw_report(a, 10)
+    a.halt()
+    a.label("t1")
+    a.ldi(0, 0x5C)
+    a.cmp(0, 0)
+    a.srx(0)
+    a.label("t1r")
+    fw_store_flag(a, 1, 9)
+    a.store(0, 8)
+    a.halt()
+    return a
+
+
+@cocotb.test()
+async def test_thr_abandoned_srx_takes_no_byte(dut):
+    """threads.md: 'An abandoned instruction has no effect at all: no
+    register, flag, byte taken from the serial engine'; rule 4: a parked
+    SRX watches the engine and its condition (byte received) is latched;
+    TSTOP abandons 'any parked instruction'. Rule 6 lets a latched thread
+    run only at an instruction boundary, so a byte that arrives while T0's
+    TSTOP is being fetched is latched by T1's SRX and then abandoned.
+    T1 (flag 1, R0 0x5C) parks in SRX. T0 runs a DELAY, 3 NOPs, TSTOP, then
+    three SRX of its own, and restarts T1 just after its SRX to record T1's
+    (flag, R0). A USB handshake packet (bytes 0x80, 0xD2) is played at a
+    swept offset s. Whatever s: the bytes T1 committed followed by the bytes
+    T0 received are exactly [0x80, 0xD2] (none lost, none twice), and if T1
+    did not commit, its R0 is still 0x5C and flag 1. Early s -> T1 gets
+    0x80; late s -> T0 gets both; the switch point is found by bisection
+    and the 7 offsets around it are all checked (one of them has the byte
+    arriving during TSTOP's fetch)."""
+    chip = await new_chip(dut)
+    D = 400
+    prog = _srx_abandon_prog(D)
+    bits, _ = ser_tx_bits(USB_CFG.but(crc_tx=0), [0x80, 0xD2])
+    wave = bits_to_wave(bits, 33, tail=200, idle_pins=J)
+    assert rx_wave_robust(USB_CFG, wave)[0] == [("byte", 0x80), ("byte", 0xD2), ("end", "se0")]
+    cache = {}
+
+    async def outcome(s):
+        if s in cache:
+            return cache[s]
+        await chip.run(prog, data=[0] * 32, ext={0: J[0], 1: J[1]})
+        r = await chip.wait_drive(MK, "1", 5000, "firmware ready marker")
+        while chip.cycle < r + s:
+            await chip.clk()
+        await play_wave(chip, wave)
+        got = await chip.host_read_n(10, timeout=30000)
+        t0 = [(got[2 * i], got[2 * i + 1]) for i in range(3)]
+        t1f, t1v = got[9], got[8]
+        seq = ([t1v] if t1f == 0 else []) + [v for (f, v) in t0 if f == 0]
+        assert seq == [0x80, 0xD2], \
+            (f"s={s}: T1 (flag {t1f}, R0 {t1v:#04x}), T0 {[(f, hex(v)) for f, v in t0]}: bytes "
+             f"{[hex(x) for x in seq]}, spec exactly [0x80, 0xD2] (a byte lost or taken twice)")
+        if t1f != 0:
+            assert t1v == 0x5C and t1f == 1, f"s={s}: abandoned SRX changed T1 (flag {t1f}, R0 {t1v:#04x})"
+        cache[s] = "T1" if t1f == 0 else "T0"
+        return cache[s]
+
+    lo, hi = 0, 360
+    assert await outcome(lo) == "T1", "byte arriving long before TSTOP was not taken by T1's parked SRX"
+    assert await outcome(hi) == "T0", "byte arriving long after TSTOP was not left for T0"
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        if await outcome(mid) == "T1":
+            lo = mid
+        else:
+            hi = mid
+    for s in range(hi - 3, hi + 4):
+        await outcome(s)
+    lst = sorted(cache.items())
+    flips = sum(1 for i in range(len(lst) - 1) if lst[i][1] != lst[i + 1][1])
+    assert flips == 1, f"outcome not monotonic in s: {lst}"
+
+
+@cocotb.test()
+async def test_thr_abandoned_stx_queues_nothing(dut):
+    """threads.md: an abandoned instruction queues no 'byte ... to' the
+    engine; rule 3: 'STX while the engine is full' is a blocking
+    instruction; TSTOP abandons a parked one. serial_engine.md: one byte
+    shifting plus one waiting; 'A byte queued after the packet has ended
+    starts a new packet.' The engine is shared ('SCFG/STX/SRX/SRD from both
+    threads go to the same engine'): T0 configures it (NRZ, P = 33), T1
+    queues 0x35, 0xCA and blocks on 0x0F; T0 TSTOPs it ~100 cycles in (byte
+    1 needs 264). The first packet is exactly 0x35 0xCA and the pins are
+    released; T1's marker after the STX never shows; T0's own later STX of
+    0x96 is a packet of its own."""
+    chip = await new_chip(dut)
+    P = 33
+    cfg = SerCfg(P=P, S=16)
+    a = Asm()
+    fw_ser_config(a, cfg)
+    a.tstart("t1")
+    a.delay(100)
+    a.tstop()
+    a.set(MK, 1, PP)
+    a.delay(42, 1)                 # 1344 clocks: packet 1 (528) is over
+    a.ldi(0, 0x96)
+    a.stx(0)
+    fw_spin(a)
+    a.label("t1")
+    a.ldi(0, 0x35); a.ldi(1, 0xCA); a.ldi(2, 0x0F)
+    a.stx(0); a.stx(1); a.stx(2)
+    a.set(MK2, 1, PP)
+    fw_spin(a)
+    b1, _ = ser_tx_bits(cfg, [0x35, 0xCA])
+    b2, _ = ser_tx_bits(cfg, [0x96])
+    e1, e2 = expected_trace(b1, P, "Z"), expected_trace(b2, P, "Z")
+    await chip.run(a)
+    t0 = await tx_capture(chip, ("Z", "Z"), len(e1) + 300)
+    m = tx_mismatch(chip, t0, e1, ("Z", "Z"), 300, P)
+    assert m is None, f"packet 1 not exactly 0x35 0xCA (abandoned STX queued its byte?): {m}"
+    t1 = await tx_capture(chip, ("Z", "Z"), len(e2) + 50)
+    m = tx_mismatch(chip, t1, e2, ("Z", "Z"), 50, P)
+    assert m is None, f"T0's later packet not exactly 0x96: {m}"
+    assert chip.pin_hist(MK) == ["Z", "1"] and chip.pin_hist(MK2, 1) == ["Z"], \
+        f"markers MK {chip.pin_hist(MK)} MK2 {chip.pin_hist(MK2, 1)}: spec MK set, MK2 never (STX abandoned)"

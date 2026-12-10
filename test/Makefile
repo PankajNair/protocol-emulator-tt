@@ -66,7 +66,7 @@ endif
 # test: directed RTL tests; test_uart / test_ws2812 / test_spi_target / test_onewire / test_ps2_host / test_swd / test_jtag / test_ser / test_usb_kbd:
 # end-to-end protocol firmware on the RTL against independent models;
 # test_host_loader: the demo-board host library (firmware/host/) on the RTL
-COCOTB_TEST_MODULES = test,test_uart,test_ws2812,test_spi_target,test_onewire,test_ps2_host,test_swd,test_jtag,test_ser,test_usb_kbd,test_host_loader
+COCOTB_TEST_MODULES = test,test_threads,test_i2c_uart_bridge,test_uart,test_ws2812,test_spi_target,test_onewire,test_ps2_host,test_swd,test_jtag,test_ser,test_usb_kbd,test_host_loader
 
 # include cocotb's make rules to take care of the simulator setup
 include $(shell cocotb-config --makefiles)/Makefile.sim
@@ -79,6 +79,12 @@ include $(shell cocotb-config --makefiles)/Makefile.sim
 .PHONY: random
 random:
 	$(MAKE) COCOTB_TEST_MODULES=test_random
+
+# Two hardware threads (docs/threads.md): random two-thread programs, every
+# commit replayed on golden_threads.py in the RTL's order.
+.PHONY: threads
+threads:
+	$(MAKE) COCOTB_TEST_MODULES=test_random_threads
 
 # Spec-only conformance suite (spec_tests/, written by the spec-conformance
 # agent from docs/ alone, never from the RTL; docs/VAL.md section 21).
@@ -97,4 +103,4 @@ board:
 # own gate.
 .PHONY: slow
 slow:
-	$(MAKE) COCOTB_TEST_MODULES=test_nec_ir,test_can,test_can_rx,test_can_rx_engine,test_i2c_target
+	$(MAKE) COCOTB_TEST_MODULES=test_nec_ir,test_can,test_can_rx,test_can_rx_engine,test_i2c_target,test_lin_responder

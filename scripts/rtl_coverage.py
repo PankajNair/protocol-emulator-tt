@@ -20,6 +20,7 @@ Suites (each a Verilator build with --coverage-line --coverage-toggle):
              protocol firmware / host library end-to-end modules)
   spec       spec_tests/ (the spec-only conformance suite)
   random     test_random.py, default generator, --seeds seeds
+  threads    test_random_threads.py (two hardware threads), --seeds seeds
   <profile>  test_random.py under each STIM_PROFILE, --seeds/2 seeds
 
 The board suite (tb_board.v) is not one of them: it models floating
@@ -55,7 +56,10 @@ VFLAGS = "--coverage-line --coverage-toggle --coverage-underscore"
 # "toggle"; for toggle the comment is "sig[bit]:0->1" as Verilator
 # names it. Filled from the first full run's holes; every entry says
 # why the hole cannot (or need not) be closed from the pins.
-_UNREACH_CASE = "unreachable: state is 2 bits and all four encodings have their own case arm"
+_UNREACH_CASE = ("unreachable: state is 3 bits and only encodings 0-4 are ever entered "
+                 "(agent_core_threads_props.v asserts state <= S_IDLE, proven)")
+_IDLE_ELSE = ("unreachable: in IDLE the other thread is always parked "
+              "(agent_core_threads_props.v property 2f, proven), so it resumes, never fetches")
 _START_FALL = ("unreachable: LOAD is entered only from reset and START's first rise leaves it, so "
                "START is never seen falling in LOAD (`rtl_coverage.py prove`, BMC + induction); "
                "no consumer either (core.v marks it unused)")
@@ -69,19 +73,19 @@ _MASK0 = ("constant 1 by construction: crc_mask = 0xFFFF >> (15 - width-1) keeps
           "width 1-16; the 1->0 is only Verilator's 2-state power-up")
 _ENA = "the TinyTapeout harness holds ena high whenever the design is powered; unused by the design"
 WAIVED: dict[tuple[str, str, int, str], str] = {
-    ("cpu/core.v", "line", 386, "case"): _UNREACH_CASE,
-    ("cpu/core.v", "line", 538, "case"): _UNREACH_CASE,
+    ("cpu/core.v", "line", 704, "case"): _UNREACH_CASE,
+    ("cpu/core.v", "line", 591, "else"): _IDLE_ELSE,
     ("io/ser_engine.v", "line", 398, "case"): _UNREACH_SER,
     ("io/ser_engine.v", "toggle", 130, "crc_mask[0]:1->0"): _MASK0,
     **{(f, "toggle", n, f"start_fall:{e}"): _START_FALL
-       for f, n in (("cpu/core.v", 74), ("io/pin_ctrl.v", 84), ("top.v", 38)) for e in ("0->1", "1->0")},
+       for f, n in (("cpu/core.v", 75), ("io/pin_ctrl.v", 85), ("top.v", 39)) for e in ("0->1", "1->0")},
     **{(f, "toggle", n, f"{s}[4]:{e}"): _CONST0
        for f, n, s in (("io/pin_ctrl.v", 63, "uio_out"), ("io/pin_ctrl.v", 64, "uio_oe"),
                        ("top.v", 18, "uio_out"), ("top.v", 19, "uio_oe")) for e in ("0->1", "1->0")},
     ("io/pin_ctrl.v", "toggle", 64, "uio_oe[5]:1->0"): _OE5,
     ("top.v", "toggle", 19, "uio_oe[5]:1->0"): _OE5,
     **{(f, "toggle", n, f"_unused:{e}"): _UNUSED
-       for f, n in (("cpu/core.v", 548), ("top.v", 136)) for e in ("0->1", "1->0")},
+       for f, n in (("cpu/core.v", 714), ("top.v", 139)) for e in ("0->1", "1->0")},
     ("top.v", "toggle", 20, "ena:1->0"): _ENA,
 }
 
@@ -115,6 +119,8 @@ def suite_cmd(name: str, seeds: int) -> tuple[str, dict]:
         return f"{base} SIM_BUILD=sim_build/vcov spec", env
     if name == "board":
         return f"{base} SIM_BUILD=sim_build/vcov_board board", env
+    if name == "threads":
+        return f"{base} SIM_BUILD=sim_build/vcov threads", {"SEEDS": str(seeds)}
     env["COV_DIR"] = str(OUT / f"seqcov_{name}")
     if name == "random":
         env["SEEDS"] = str(seeds)
@@ -130,7 +136,7 @@ def suite_cmd(name: str, seeds: int) -> tuple[str, dict]:
 
 def cmd_run(a) -> int:
     OUT.mkdir(parents=True, exist_ok=True)
-    suites = a.suites.split(",") if a.suites else ["directed", "spec", "random", *PROFILES]
+    suites = a.suites.split(",") if a.suites else ["directed", "spec", "random", "threads", *PROFILES]
     if not a.suites:  # a full run replaces every suite's data
         for old in OUT.glob("*.dat"):
             old.unlink()

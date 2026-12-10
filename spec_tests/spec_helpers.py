@@ -1,7 +1,7 @@
 """Spec-derived helpers for the black-box conformance suite.
 
 Everything here is written from docs/isa.md, docs/architecture.md,
-docs/protocol_timing.md and docs/serial_engine.md alone. Nothing is taken from the RTL, the
+docs/protocol_timing.md, docs/serial_engine.md and docs/threads.md alone. Nothing is taken from the RTL, the
 reference model, the assembler or the existing tests.
 
 Three parts:
@@ -33,10 +33,17 @@ OP = dict(NOP=0, HALT=1, RET=2, BRANCH=3, LDI=4, SET=5, OUT=6, IN=7,
           # ("Resolved (2026-10-23): XOR and ADD added (opcodes 19 and 20,
           # reg-reg format)").
           XOR=19, ADD=20)
-# isa.md Opcode table row `29-31` *reserved* ("21-28 were reserved too until
-# the serial engine took 21-24, 2026-11-04, and ISA v2 took 25-28, 2026-12").
-# (spec-conformance pass 5: was 25-31 before ISA v2.)
-RESERVED_OPS = list(range(29, 32))
+# isa.md Opcode table row `30-31` *reserved* ("21-29 were reserved too until
+# the serial engine took 21-24, 2026-11-04, ISA v2 took 25-28 and the
+# threads 29, 2026-12").
+# (spec-conformance pass 5: was 25-31 before ISA v2; pass 6: was 29-31
+# before THREAD took 29.)
+RESERVED_OPS = list(range(30, 32))
+# isa.md row `29` THREAD, branch format `opcode(5) | addr(9) | cond(2)`;
+# threads.md: cond 00 TSTART addr, 01 TSTOP, 10 TID, 11 illegal (NOP +
+# illegal-opcode flag).
+THREAD_OP = 29
+TSTART, TSTOP, TID, TILLEGAL = 0, 1, 2, 3
 # isa.md rows 25-28 (ISA v2): RR is reg-reg with a function field in
 # word[2:0]; ALUI/ALUI2/CMPI are reg+imm with `sel(1) | imm8(8)`.
 V2 = dict(RR=25, ALUI=26, ALUI2=27, CMPI=28)
@@ -317,6 +324,25 @@ class Asm:
 
     def cmplti(self, rd, k):
         self.raw(enc_ri_sel(V2["CMPI"], rd, 1, k))
+
+    # -- threads (isa.md row 29, docs/threads.md) ---------------------------------
+    def thread(self, cond, addr=0):
+        """THREAD with an explicit cond and a (possibly ignored) addr; addr may
+        be a label."""
+        _chk(cond, 2, "cond")
+        self.items.append(lambda: enc_branch(THREAD_OP, self._addr(addr), cond))
+
+    def tstart(self, target):
+        # threads.md: 'TSTART addr: the other thread runs from word addr'
+        self.thread(TSTART, target)
+
+    def tstop(self, addr=0):
+        # threads.md: 'TSTOP: the other thread stops ... addr ignored'
+        self.thread(TSTOP, addr)
+
+    def tid(self, addr=0):
+        # threads.md: 'TID: flag = the executing thread's number ... addr ignored'
+        self.thread(TID, addr)
 
     def ldi_addr(self, rd, target, hi=False):
         """LDI Rd, (word index of label `target`) & 0xFF (or >> 8 if hi),
@@ -1072,9 +1098,10 @@ def _selftest():
         d = _decode(w)
         assert (d["op"], d["rd"], d["rs"], d["res"]) == (op, rd, rs, res)
     assert OP["XOR"] == 19 and OP["ADD"] == 20
-    assert RESERVED_OPS == [29, 30, 31] and V2_OPS == [25, 26, 27, 28]
-    assert not set(OP.values()) & set(RESERVED_OPS + ENGINE_OPS + V2_OPS)
-    assert len(OP) + len(ENGINE_OPS) + len(V2_OPS) + len(RESERVED_OPS) == 32
+    assert RESERVED_OPS == [30, 31] and V2_OPS == [25, 26, 27, 28] and THREAD_OP == 29
+    assert not set(OP.values()) & set(RESERVED_OPS + ENGINE_OPS + V2_OPS + [THREAD_OP])
+    assert len(OP) + len(ENGINE_OPS) + len(V2_OPS) + len(RESERVED_OPS) + 1 == 32
+    _selftest_threads()
     _selftest_v2()
     # reference models (isa.md rows: wrap mod 256; carry iff sum > 255)
     assert ref_add(0xFF, 0x01) == (0x00, 1) and ref_add(0x7F, 0x80) == (0xFF, 0)
@@ -1165,6 +1192,69 @@ def _selftest_v2():
             pass
         else:
             raise AssertionError("v2 range check missing")
+
+
+def busy_finish(x0, done, same_cycle):
+    """threads.md Scheduling rules 2-6, for a thread whose blocking
+    instruction has its first EXECUTE cycle at x0 while the other thread is
+    always ready and runs only 3-cycle instructions. `done` is the cycle its
+    condition first holds (DELAY/timed-out WAIT: x0 + N, the cycle a
+    single-thread core would commit it in). Returns the cycle of its
+    finishing EXECUTE.
+      * done == x0: 'on its first EXECUTE cycle the instruction is evaluated
+        as usual' -> it finishes there, no park.
+      * else it parks at x0, the other thread's instructions start at x0+1
+        and commit at x0+3+3j; at the first commit boundary where the
+        latched condition is visible it resumes the next cycle ('it finishes
+        the parked instruction in one EXECUTE cycle').
+    same_cycle: AMBIGUOUS whether a condition latched in cycle X is already
+    visible at a boundary (commit) in the same cycle X. True: boundary >= X;
+    False: boundary > X. The two differ only when X is a commit cycle."""
+    if done <= x0:
+        return x0
+    j = 0
+    while True:
+        c = x0 + 3 + 3 * j
+        if c > done or (same_cycle and c == done):
+            return c + 1
+        j += 1
+
+
+def _selftest_threads():
+    b = lambda *parts: int("".join(parts), 2)  # noqa: E731
+    a = Asm()
+    a.tstart(0x155); a.tstop(); a.tid(); a.thread(TILLEGAL, 0x1FF)
+    a.tstop(0x1FF); a.tid(0x0AA); a.label("x"); a.tstart("x")
+    exp = [b("11101", "101010101", "00"), b("11101", "000000000", "01"),
+           b("11101", "000000000", "10"), b("11101", "111111111", "11"),
+           b("11101", "111111111", "01"), b("11101", "010101010", "10"),
+           b("11101", "000000110", "00")]
+    got = a.words()
+    assert got == exp, [(i, hex(g), hex(e)) for i, (g, e) in enumerate(zip(got, exp)) if g != e]
+    assert got[3] == 0xEFFF and enc_0op(29, 0x7FF) == 0xEFFF
+    for w in got:
+        d = _decode(w)
+        assert d["op"] == 29
+    assert _decode(got[0])["addr"] == 0x155 and _decode(got[0])["low2"] == 0
+    try:
+        Asm().thread(4)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("thread cond range check missing")
+    # threads.md example: 'SET high, DELAY 100, SET low is 106 cycles alone,
+    # 112-116 cycles with a busy second thread'. SET high commits at e = 0;
+    # the other thread's instruction e+1..e+3; DELAY FETCH e+4, e+5, first
+    # EXECUTE x0 = e+6; done at x0 + N; finishing EXECUTE F; then one of the
+    # other's (F+1..F+3) and SET low (F+4..F+6).
+    for n, exp_g in ((0, (12, 12)), (1, (16, 16)), (2, (16, 16)), (3, (16, 19)),
+                     (100, (115, 115)), (101, (115, 115)), (102, (115, 118))):
+        g = tuple(busy_finish(6, 6 + n, sc) + 6 for sc in (True, False))
+        assert g == exp_g, (n, g, exp_g)
+        single = 6 + n
+        for x in g:  # threads.md: 'between the single-thread time + 3n and + 3n + 4', n = 2
+            assert single + 6 <= x <= single + 10, (n, x)
+    assert busy_finish(6, 106, True) + 6 in range(112, 117)
 
 
 def _selftest_engine():
