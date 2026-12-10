@@ -123,6 +123,24 @@ the brief.
   the SD Physical Layer spec (stricter than a real card: it checks every
   command's CRC7), with random response and data-token delays, for both
   SDHC and SDSC, including a corrupted data CRC (reported as status 6).
+- `protocols/hdmi_cec.asm` -- HDMI-CEC device, logical address 4
+  (Playback Device 1), physical address 1.0.0.0, on one open-drain pin
+  (0). Receives any message (start bit by its 3.5-3.9 ms low, bits by
+  their low time, sampled at 1.05 ms), ACKs every block of a message
+  addressed to it (ACK bit held low to 1.5 ms), leaves broadcasts and
+  others' messages alone. Answers Give OSD Name ("PE"), Give Device
+  Power Status, Get CEC Version and Give Physical Address (a broadcast
+  Report Physical Address); any other opcode addressed to it gets a
+  Feature Abort, never for a broadcast or a Feature Abort. Sends as an
+  initiator: waits 7 bit periods of free line, checks the line at every
+  1 bit it sends and stops if another initiator holds it low (lost
+  arbitration), and retries up to 5 times after a loss or a NACK.
+  Verified by `test/test_hdmi_cec.py` against a TV model written from
+  the CEC spec that decodes the device's frames from line edges alone
+  and checks every timing against the spec's windows: polls, every
+  reply, Feature Abort, a broadcast, a NACKed reply resent, and an
+  arbitration collision (the TV starts in the same cycle and wins; its
+  frame comes out intact and the device retries).
 - `protocols/lin_responder.asm` -- LIN 2.x responder (slave) node,
   19200 baud, TX/RX on pins 2/3 to a LIN transceiver: break detection
   (>= 11 dominant bits), sync, protected identifier, enhanced checksum;
