@@ -549,7 +549,7 @@ shadow of the driver state.
 
 | Gate | Pass criterion |
 |---|---|
-| `directed` | `make -C test -B`: all directed tests, the protocol firmware end to end (UART, WS2812, SPI target, 1-Wire, PS/2, SWD, JTAG, USB keyboard, serial engine) and the host library pass (84) |
+| `directed` | `make -C test -B`: all directed tests, the protocol firmware end to end (UART, WS2812, SPI target, 1-Wire, PS/2, SWD, JTAG, USB keyboard, serial engine) and the host library pass (93) |
 | `slow_protocols` | `make -C test slow`: protocol tests too slow to rerun per mutant (NEC IR, one 68 ms frame; CAN transmit and receive, 50 kbit/s; CAN receive at 500 kbit/s on the serial engine; the I2C target) |
 | `pytest` | golden-model self-check + assembler unit tests pass |
 | `board` | `make -C test board`: loopback, two-chip link, I2C, SPI pass |
@@ -1551,3 +1551,36 @@ proven never to reach the pins, `pin_ctrl.v:138` stricter than spec,
 controls 8/8 rejected; 92 in `ser_engine.v`). The engine ones are mostly
 reset values and configuration bits that the directed tests always set
 the same way.
+
+## 25. ISA v2 (2026-12)
+
+Four opcodes (25-28: `RR` with `AND`/`OR`/`SUB`/`MOV`/`STOREX`/`JR`,
+`ANDI`/`ORI`, `XORI`/`ADDI`, `CMPI`/`CMPLTI`) and a 4-entry return stack
+in place of the single return register (docs/isa.md "ISA v2"). Every
+gate was extended:
+
+| Gate | What was added | Now |
+|---|---|---|
+| Directed | one test per new operation and both flag polarities; 4-deep nesting, a fifth `CALL` overflowing, every stack entry carrying full 9-bit addresses; `JR` jump table on both pages; illegal `RR` functions | 93/93 |
+| Random differential | the generator emits every v2 operation, forward `JR` blocks and subroutine chains up to 4 deep; the golden model was extended from the spec and all four stack entries are compared every instruction | 100 seeds and 4 profiles |
+| Functional coverage | bins for each `RR` function, `JR` page, immediate operation, the new flag writers' outcomes, `STOREX`, and the stack depth reached by each `CALL` | 140/140 |
+| Spec-only suite | pass 5, from `isa.md` alone: 25 new tests, 3 existing tests changed by the spec (nested `CALL`, reserved 25-28) | 132/132 |
+| Formal | the four core property files that stated v1 behaviour restated for v2 (return-stack ghost model, datapath writes, illegal set, flag writers) | 12/12 proven, 373/373 covers + 17 deep |
+| Mutation gate | #41-50: `SUB` borrow, push and pop shifts, `STOREX` address, `JR` page, `CMPLTI` boundary, `ADDI` carry, `ORI` select, illegal `RR` functions, `MOV` source; #4 and #8 moved to the v2 boundaries | 50/50 killed |
+| RTL coverage | the return stack's high address bits needed `test_call_ret_stack_high_addresses` | 281/284 lines, 0 unwaived |
+
+**What the spec-only pass found in the docs** (fixed before it was
+counted): `RET`'s row and the Branch format text still described the
+single return register; the stack cost was given as 27 flops (it is
+36); the `LOOP` row's list of flag writers missed `SUB`, `ADDI`,
+`CMPI`/`CMPLTI` and `SRX`; where an orphan `RET` jumps was ambiguous;
+and nothing said `JR` leaves the return stack alone.
+
+**Two generator bugs the new opcodes exposed** (no RTL bug): the
+`nested_flow` profile's list of register writers lacked the v2 ones, so
+a loop body could overwrite its own counter (a hang, caught as a
+`MAX_CYCLES` trip); and `CMPI`'s equal outcome was a 1-in-256 event
+until its constants were biased toward values registers commonly hold.
+
+The blind census and the equivalence proofs of §20 and §24 were run on
+the RTL before v2; they are re-run once on the final RTL.

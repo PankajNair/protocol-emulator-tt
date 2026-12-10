@@ -33,13 +33,24 @@ OP = dict(NOP=0, HALT=1, RET=2, BRANCH=3, LDI=4, SET=5, OUT=6, IN=7,
           # ("Resolved (2026-10-23): XOR and ADD added (opcodes 19 and 20,
           # reg-reg format)").
           XOR=19, ADD=20)
-RESERVED_OPS = list(range(25, 32))  # isa.md: `25-31` reserved
+# isa.md Opcode table row `29-31` *reserved* ("21-28 were reserved too until
+# the serial engine took 21-24, 2026-11-04, and ISA v2 took 25-28, 2026-12").
+# (spec-conformance pass 5: was 25-31 before ISA v2.)
+RESERVED_OPS = list(range(29, 32))
+# isa.md rows 25-28 (ISA v2): RR is reg-reg with a function field in
+# word[2:0]; ALUI/ALUI2/CMPI are reg+imm with `sel(1) | imm8(8)`.
+V2 = dict(RR=25, ALUI=26, ALUI2=27, CMPI=28)
+V2_OPS = list(range(25, 29))
+# isa.md Reg-reg format: "0 AND, 1 OR, 2 SUB, 3 MOV, 4 STOREX, 5 JR; 6 and 7
+# are illegal".
+RR_FN = dict(AND=0, OR=1, SUB=2, MOV=3, STOREX=4, JR=5)
+RR_ILLEGAL_FNS = (6, 7)
 # (parent edit 2026-11-04: 21-24 became the serial engine's SCFG/STX/SRX/SRD,
 # docs/serial_engine.md. Spec tests for them: test_ser_* in
 # test_spec_conformance.py, spec-conformance pass 4.)
 ENGINE_OPS = list(range(21, 25))
 # isa.md Opcode table rows 21-24 and serial_engine.md: "Four opcodes from the
-# reserved range drive it: SCFG, STX, SRX, SRD (21-24; 25-31 stay reserved)".
+# reserved range drive it: SCFG, STX, SRX, SRD (21-24)".
 ENG = dict(SCFG=21, STX=22, SRX=23, SRD=24)
 # (parent edit 2026-10-23: was 19-31 until XOR/ADD took 19 and 20; this list
 # follows the doc mechanically. Spec tests FOR XOR/ADD are left to an
@@ -81,6 +92,22 @@ def enc_rr(op, rd, rs, reserved7=0):
     """Reg-reg format: opcode(5) | Rd(2) | Rs(2) | reserved(7)."""
     return ((_chk(op, 5, "op") << 11) | (_chk(rd, 2, "rd") << 9)
             | (_chk(rs, 2, "rs") << 7) | _chk(reserved7, 7, "reserved7"))
+
+
+def enc_rrf(rd, rs, fn, page=0, ign=0):
+    """isa.md ISA v2 `RR` (25): reg-reg format `opcode(5) | Rd(2) | Rs(2) |
+    reserved(7)` with 'a function field in word[2:0]'; 'JR also uses word[3]
+    as its page bit. word[6:4], and word[3] for the other functions, are
+    ignored.' `ign` is word[6:4]."""
+    return ((V2["RR"] << 11) | (_chk(rd, 2, "rd") << 9) | (_chk(rs, 2, "rs") << 7)
+            | (_chk(ign, 3, "ign") << 4) | (_chk(page, 1, "page") << 3) | _chk(fn, 3, "fn"))
+
+
+def enc_ri_sel(op, rd, sel, imm8):
+    """isa.md Reg+immediate format: 'ALUI/ALUI2/CMPI (26-28) split imm as
+    sel(1) | imm8(8): imm[8] picks one of the opcode's two operations and
+    imm[7:0] is the constant, in LDI's position.'"""
+    return enc_ri(op, rd, (_chk(sel, 1, "sel") << 8) | _chk(imm8, 8, "imm8"))
 
 
 def pin_imm(pin, bit, low5=0):
@@ -249,6 +276,55 @@ class Asm:
         # CRC bits 7:0 / 15:8 (k = 1 / 2); other k read 0'.
         self.raw(enc_ri(ENG["SRD"], rd, _chk(k, 4, "k")))
 
+    # -- ISA v2 (isa.md rows 25-28) ---------------------------------------------
+    def rrf(self, fn, rd, rs, page=0, ign=0):
+        self.raw(enc_rrf(rd, rs, fn, page, ign))
+
+    def and_(self, rd, rs, page=0, ign=0):
+        self.rrf(RR_FN["AND"], rd, rs, page, ign)
+
+    def or_(self, rd, rs, page=0, ign=0):
+        self.rrf(RR_FN["OR"], rd, rs, page, ign)
+
+    def sub(self, rd, rs, page=0, ign=0):
+        self.rrf(RR_FN["SUB"], rd, rs, page, ign)
+
+    def mov(self, rd, rs, page=0, ign=0):
+        self.rrf(RR_FN["MOV"], rd, rs, page, ign)
+
+    def storex(self, rd, rs, page=0, ign=0):
+        # isa.md row 25: 'STOREX writes Rd to data memory at 512 + Rs'
+        self.rrf(RR_FN["STOREX"], rd, rs, page, ign)
+
+    def jr(self, rs, page=0, rd=0, ign=0):
+        # isa.md row 25: 'JR jumps to word word[3]*256 + Rs'
+        self.rrf(RR_FN["JR"], rd, rs, page, ign)
+
+    def andi(self, rd, k):
+        self.raw(enc_ri_sel(V2["ALUI"], rd, 0, k))
+
+    def ori(self, rd, k):
+        self.raw(enc_ri_sel(V2["ALUI"], rd, 1, k))
+
+    def xori(self, rd, k):
+        self.raw(enc_ri_sel(V2["ALUI2"], rd, 0, k))
+
+    def addi(self, rd, k):
+        self.raw(enc_ri_sel(V2["ALUI2"], rd, 1, k))
+
+    def cmpi(self, rd, k):
+        self.raw(enc_ri_sel(V2["CMPI"], rd, 0, k))
+
+    def cmplti(self, rd, k):
+        self.raw(enc_ri_sel(V2["CMPI"], rd, 1, k))
+
+    def ldi_addr(self, rd, target, hi=False):
+        """LDI Rd, (word index of label `target`) & 0xFF (or >> 8 if hi),
+        resolved lazily like branch targets."""
+        self.items.append(lambda: enc_ri(OP["LDI"], _chk(rd, 2, "rd"),
+                                         (self._addr(target) >> 8) if hi
+                                         else (self._addr(target) & 0xFF)))
+
     def org(self, word):
         """Pad with NOP (all-zero words, isa.md NOP row) up to word index
         `word`, so code can be placed in the data region (isa.md Branch
@@ -272,6 +348,32 @@ def ref_add(rd, rs):
     """isa.md ADD row: `Rd <= (Rd + Rs) mod 256`; 'sets the shared flag to
     the carry out (1 iff Rd + Rs > 255)'. Returns (result, flag)."""
     return (rd + rs) & 0xFF, 1 if rd + rs > 255 else 0
+
+
+# ISA v2 reference values (isa.md rows 25-28). Each returns (Rd', flag')
+# with flag' = None meaning 'flag untouched'.
+def ref_v2(op, x, y):
+    if op == "and":
+        return x & y, None
+    if op == "or":
+        return x | y, None
+    if op == "sub":     # 'Rd <= (Rd - Rs) mod 256, flag = borrow (1 iff Rs > Rd, unsigned)'
+        return (x - y) & 0xFF, 1 if y > x else 0
+    if op == "mov":     # 'Rd <= Rs'
+        return y, None
+    if op == "andi":
+        return x & y, None
+    if op == "ori":
+        return x | y, None
+    if op == "xori":    # 'flag untouched'
+        return x ^ y, None
+    if op == "addi":    # 'flag = carry out (as ADD)'
+        return (x + y) & 0xFF, 1 if x + y > 255 else 0
+    if op == "cmpi":    # 'Rd unchanged ... flag = (Rd == imm8)'
+        return x, 1 if x == y else 0
+    if op == "cmplti":  # 'flag = (Rd < imm8), unsigned'
+        return x, 1 if x < y else 0
+    raise ValueError(op)
 
 
 def crc8(data, poly=0x07, init=0x00):
@@ -970,9 +1072,10 @@ def _selftest():
         d = _decode(w)
         assert (d["op"], d["rd"], d["rs"], d["res"]) == (op, rd, rs, res)
     assert OP["XOR"] == 19 and OP["ADD"] == 20
-    assert RESERVED_OPS == list(range(25, 32))
-    assert not set(OP.values()) & set(RESERVED_OPS + ENGINE_OPS)
-    assert len(OP) + len(ENGINE_OPS) + len(RESERVED_OPS) == 32
+    assert RESERVED_OPS == [29, 30, 31] and V2_OPS == [25, 26, 27, 28]
+    assert not set(OP.values()) & set(RESERVED_OPS + ENGINE_OPS + V2_OPS)
+    assert len(OP) + len(ENGINE_OPS) + len(V2_OPS) + len(RESERVED_OPS) == 32
+    _selftest_v2()
     # reference models (isa.md rows: wrap mod 256; carry iff sum > 255)
     assert ref_add(0xFF, 0x01) == (0x00, 1) and ref_add(0x7F, 0x80) == (0xFF, 0)
     assert ref_add(0x80, 0x80) == (0x00, 1) and ref_add(0xFF, 0xFF) == (0xFE, 1)
@@ -1006,6 +1109,62 @@ def _selftest():
             raise AssertionError("range check missing")
     _selftest_engine()
     print("spec_helpers self-test: OK")
+
+
+def _selftest_v2():
+    """ISA v2 encodings, hand-derived bit strings from isa.md: opcode =
+    word[15:11]; RR: Rd word[10:9], Rs word[8:7], ignored word[6:4], page
+    word[3], fn word[2:0]; ALUI/ALUI2/CMPI: Rd word[10:9], sel word[8],
+    imm8 word[7:0]."""
+    b = lambda *parts: int("".join(parts), 2)  # noqa: E731
+    a = Asm()
+    a.and_(2, 1); a.or_(0, 3); a.sub(3, 0); a.mov(0, 3, ign=7); a.storex(1, 2)
+    a.jr(3, page=1); a.jr(0, page=0, rd=2, ign=5); a.sub(1, 1, page=1)
+    a.rrf(6, 0, 1); a.rrf(7, 3, 3, page=1, ign=7)
+    a.andi(3, 0x0F); a.ori(1, 0xA5); a.xori(0, 0xFF); a.addi(2, 0x01)
+    a.cmpi(1, 0x80); a.cmplti(3, 0x7F)
+    exp = [b("11001", "10", "01", "000", "0", "000"),
+           b("11001", "00", "11", "000", "0", "001"),
+           b("11001", "11", "00", "000", "0", "010"),
+           b("11001", "00", "11", "111", "0", "011"),
+           b("11001", "01", "10", "000", "0", "100"),
+           b("11001", "00", "11", "000", "1", "101"),
+           b("11001", "10", "00", "101", "0", "101"),
+           b("11001", "01", "01", "000", "1", "010"),
+           b("11001", "00", "01", "000", "0", "110"),
+           b("11001", "11", "11", "111", "1", "111"),
+           b("11010", "11", "0", "00001111"),
+           b("11010", "01", "1", "10100101"),
+           b("11011", "00", "0", "11111111"),
+           b("11011", "10", "1", "00000001"),
+           b("11100", "01", "0", "10000000"),
+           b("11100", "11", "1", "01111111")]
+    got = a.words()
+    assert got == exp, [(i, hex(g), hex(e)) for i, (g, e) in enumerate(zip(got, exp)) if g != e]
+    assert got[0] == 0xCC80 and got[5] == 0xC98D and got[11] == 0xD3A5 and got[15] == 0xE77F
+    for w in got[:10]:
+        assert _decode(w)["op"] == 25
+    assert [_decode(w)["op"] for w in got[10:]] == [26, 26, 27, 27, 28, 28]
+    # lazy label LDI
+    c = Asm(); c.ldi_addr(1, "x"); c.org(300); c.label("x"); c.halt()
+    assert c.words()[0] == enc_ri(OP["LDI"], 1, 300 & 0xFF)
+    c = Asm(); c.ldi_addr(2, "x", hi=True); c.org(300); c.label("x")
+    assert c.words()[0] == enc_ri(OP["LDI"], 2, 1)
+    # reference values
+    assert ref_v2("sub", 0, 1) == (0xFF, 1) and ref_v2("sub", 5, 5) == (0, 0)
+    assert ref_v2("sub", 0x7F, 0x80) == (0xFF, 1) and ref_v2("sub", 0x80, 0x7F) == (1, 0)
+    assert ref_v2("addi", 0xFF, 1) == (0, 1) and ref_v2("addi", 0x7F, 0x80) == (0xFF, 0)
+    assert ref_v2("cmplti", 0x7F, 0x80) == (0x7F, 1) and ref_v2("cmplti", 0x80, 0x7F) == (0x80, 0)
+    assert ref_v2("cmplti", 5, 5) == (5, 0) and ref_v2("cmpi", 5, 5) == (5, 1)
+    assert ref_v2("mov", 1, 2) == (2, None) and ref_v2("and", 0xF0, 0x3C) == (0x30, None)
+    for bad in (lambda: Asm().jr(0, page=2), lambda: Asm().andi(0, 256),
+                lambda: Asm().rrf(8, 0, 0), lambda: Asm().mov(0, 0, ign=8)):
+        try:
+            bad()
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("v2 range check missing")
 
 
 def _selftest_engine():

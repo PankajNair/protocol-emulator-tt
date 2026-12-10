@@ -27,14 +27,18 @@ import os
 import sys
 
 EXPECTED_OPEN = {
-    # Default generator never emits reserved opcodes 21-31; test.py's
+    # Default generator never emits reserved opcodes 29-31 or RR functions 6/7; test.py's
     # test_illegal_opcode* cover NOP-fallthrough + sticky flag, and
     # STIM_PROFILE=illegal_mix reaches this bin and debug_flag_bins.illegal_op.
     "opcode_bins": {"ILLEGAL"},
-    # random_gen.py makes both CALL/RET misuse structurally unreachable
-    # (single leaf subroutine, RET only via CALL) and never emits
-    # illegal opcodes; test.py's directed misuse/illegal tests cover these.
-    "debug_flag_bins": {"illegal_op", "nested_call", "orphan_ret"},
+    # random_gen.py makes both return-stack misuses structurally
+    # unreachable (subroutine chains at most 4 deep, RET only via CALL)
+    # and never emits illegal encodings; test.py's directed misuse and
+    # illegal tests cover these.
+    "debug_flag_bins": {"illegal_op", "stack_overflow", "orphan_ret"},
+    # random_gen.py's JR blocks are forward jumps inside the program
+    # (words 0-255); test.py's test_jr_jump_table covers page 1.
+    "rr_bins": {"JR.p1"},
     # WAIT always gets a mandatory nonzero timeout (random_gen.py header:
     # unbounded WAIT against random stimulus has no termination bound).
     "wait_bins": {"unbounded"},

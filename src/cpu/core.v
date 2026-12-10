@@ -111,8 +111,14 @@ module protocol_cpu_core (
   reg        entering_execute;  // true for exactly the first cycle of an EXECUTE occupancy
 
   reg        flag;
+  // Return stack, RET_DEPTH (4) entries: retaddr is the top, ret_stk1-3
+  // below it. ret_depth counts the pending return addresses (0-4).
   reg [8:0]  retaddr;
-  reg        return_valid;
+  reg [8:0]  ret_stk1;
+  reg [8:0]  ret_stk2;
+  reg [8:0]  ret_stk3;
+  reg [2:0]  ret_depth;
+  wire       return_valid = (ret_depth != 3'd0);
   reg        illegal_op_flag;
   reg        call_ret_misuse_flag;
   reg        halted;  // OP_HALT -- freezes the FSM, resumable only by
@@ -155,8 +161,15 @@ module protocol_cpu_core (
   wire       w_shift_dir  = word[`SHIFT_DIR_BIT];
   wire [1:0] w_srx_exp    = word[`SRX_EXP_HI:`SRX_EXP_LO];
   wire [6:0] w_srx_mant   = word[`SRX_MANT_HI:`SRX_MANT_LO];
+  wire [2:0] w_rr_fn      = word[`RR_FN_HI:`RR_FN_LO];
+  wire       w_jr_page    = word[`JR_PAGE_BIT];
+  wire       w_alui_sel   = word[`ALUI_SEL_BIT];
 
-  wire opcode_recognized = (opcode <= 5'd24);
+  wire opcode_recognized = (opcode <= 5'd28) &&
+                           !(opcode == `OP_RR && w_rr_fn[2:1] == 2'b11);
+  wire is_rr     = (opcode == `OP_RR);
+  wire is_storex = is_rr && (w_rr_fn == `RR_STOREX);
+  wire is_jr     = is_rr && (w_rr_fn == `RR_JR);
 
   // -----------------------------------------------------------------
   // Shared DELAY/WAIT countdown counter. Declared before the regfile
@@ -227,6 +240,10 @@ module protocol_cpu_core (
 
   // ADD's 9-bit sum: low byte to Rd, bit 8 (carry out) to the flag.
   wire [8:0] add_sum = {1'b0, ra_data} + {1'b0, rb_data};
+  // RR SUB: low byte to Rd, bit 8 (borrow, Rs > Rd) to the flag.
+  wire [8:0] sub_diff = {1'b0, ra_data} - {1'b0, rb_data};
+  // ADDI: ALUI2 with imm[8] = 1.
+  wire [8:0] addi_sum = {1'b0, ra_data} + {1'b0, w_ldi_value};
 
   always @(*) begin
     reg_w_sel  = w_rd;
@@ -272,6 +289,23 @@ module protocol_cpu_core (
         reg_w_en   = 1'b1;
         reg_w_data = ser_rd_data;
       end
+      `OP_RR: begin
+        case (w_rr_fn)
+          `RR_AND: begin reg_w_en = 1'b1; reg_w_data = ra_data & rb_data; end
+          `RR_OR:  begin reg_w_en = 1'b1; reg_w_data = ra_data | rb_data; end
+          `RR_SUB: begin reg_w_en = 1'b1; reg_w_data = sub_diff[7:0];     end
+          `RR_MOV: begin reg_w_en = 1'b1; reg_w_data = rb_data;           end
+          default: ;  // STOREX, JR, illegal 6/7: no register write
+        endcase
+      end
+      `OP_ALUI: begin
+        reg_w_en   = 1'b1;
+        reg_w_data = w_alui_sel ? (ra_data | w_ldi_value) : (ra_data & w_ldi_value);
+      end
+      `OP_ALUI2: begin
+        reg_w_en   = 1'b1;
+        reg_w_data = w_alui_sel ? addi_sum[7:0] : (ra_data ^ w_ldi_value);
+      end
       default: ;
     endcase
   end
@@ -310,6 +344,7 @@ module protocol_cpu_core (
   wire [8:0] next_pc = branch_taken ? w_addr :
                        is_ret       ? retaddr :
                        loop_taken   ? w_addr :
+                       is_jr        ? {w_jr_page, rb_data} :
                                       pc + 9'd1;
 
   // -----------------------------------------------------------------
@@ -337,6 +372,11 @@ module protocol_cpu_core (
           `OP_LOADX: mem_addr_c = `DATA_BASE + {2'b0, rb_data};
           `OP_STORE: begin
             mem_addr_c  = `DATA_BASE + {1'b0, w_imm};
+            mem_we_c    = 1'b1;
+            mem_wdata_c = ra_data;
+          end
+          `OP_RR: if (w_rr_fn == `RR_STOREX) begin
+            mem_addr_c  = `DATA_BASE + {2'b0, rb_data};
             mem_we_c    = 1'b1;
             mem_wdata_c = ra_data;
           end
@@ -392,7 +432,10 @@ module protocol_cpu_core (
       entering_execute      <= 1'b0;
       flag                  <= 1'b0;
       retaddr               <= 9'd0;
-      return_valid          <= 1'b0;
+      ret_stk1              <= 9'd0;
+      ret_stk2              <= 9'd0;
+      ret_stk3              <= 9'd0;
+      ret_depth             <= 3'd0;
       illegal_op_flag       <= 1'b0;
       call_ret_misuse_flag  <= 1'b0;
       boot_addr             <= 10'd0;
@@ -454,16 +497,30 @@ module protocol_cpu_core (
                 `OP_WAIT:    flag <= wait_condition_met ? 1'b0 : 1'b1;
                 `OP_ADD:     flag <= add_sum[8];
                 `OP_SRX:     flag <= !ser_rx_avail;
+                `OP_RR:      if (w_rr_fn == `RR_SUB) flag <= sub_diff[8];
+                `OP_ALUI2:   if (w_alui_sel) flag <= addi_sum[8];
+                `OP_CMPI:    flag <= w_alui_sel ? (ra_data < w_ldi_value)
+                                                : (ra_data == w_ldi_value);
                 default: ;
               endcase
 
+              // Push shifts the stack down (a fifth pending address
+              // drops the oldest and flags misuse); pop shifts it up,
+              // the bottom entry keeping its value. An orphan RET
+              // flags misuse and leaves the depth at 0.
               if (is_call) begin
-                retaddr <= pc + 9'd1;
-                if (return_valid) call_ret_misuse_flag <= 1'b1;
-                return_valid <= 1'b1;
+                retaddr  <= pc + 9'd1;
+                ret_stk1 <= retaddr;
+                ret_stk2 <= ret_stk1;
+                ret_stk3 <= ret_stk2;
+                if (ret_depth == `RET_DEPTH) call_ret_misuse_flag <= 1'b1;
+                else                         ret_depth <= ret_depth + 3'd1;
               end else if (is_ret) begin
+                retaddr  <= ret_stk1;
+                ret_stk1 <= ret_stk2;
+                ret_stk2 <= ret_stk3;
                 if (!return_valid) call_ret_misuse_flag <= 1'b1;
-                return_valid <= 1'b0;
+                else               ret_depth <= ret_depth - 3'd1;
               end
 
               if (opcode == `OP_LOAD || opcode == `OP_LOADX) begin

@@ -99,7 +99,7 @@ the brief.
   controller's SDA change just after SCL falls for a START or STOP; it
   failed at 400 kHz). Everywhere the firmware needs time it stretches
   the clock, as I2C allows, so nothing races the controller: the longest
-  stretch is 97 cycles (2 us) at 400 kHz. No indexed STORE, so register
+  stretch is 97 cycles (2 us) at 400 kHz. Written before ISA v2's STOREX, so register
   writes go through a compare chain. Verified by
   `test/test_i2c_target.py` against an independent controller model
   written from UM10204, which honours stretching and checks the target
@@ -162,7 +162,7 @@ the brief.
   the host (status, then ID, DLC, data). Follows the transmitter's clock
   as CAN requires: hard sync on SOF, then resync on every
   recessive-to-dominant edge (`WAIT RX,0` with a timeout after each
-  recessive bit). No indexed store, so received bytes go through a shift
+  recessive bit). Written before ISA v2's STOREX, so received bytes go through a shift
   FIFO read back with `LOADX`. 253 of the 256 program words. Verified by
   `test/test_can_rx.py` against an independent transmitter node: frames
   of 0-8 bytes, transmitters 1% slow and 1% fast, and CRC, stuff and form

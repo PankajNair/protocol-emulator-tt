@@ -24,10 +24,23 @@
 //   SRX   (23) blocks; on the cycle a received byte is waiting
 //              (ser_rx_avail) it completes with Rd <= ser_rx_byte; ending
 //              on an end of packet or a timeout it writes nothing
+//   RR    (25) function word[2:0] (Reg-reg format, ISA v2):
+//              0 AND Rd <= Rd & Rs; 1 OR Rd <= Rd | Rs;
+//              2 SUB Rd <= (Rd - Rs) mod 256; 3 MOV Rd <= Rs;
+//              4 STOREX dmem[512 + Rs] <= Rd (no register write);
+//              5 JR PC <= {word[3], Rs} (no register write);
+//              6, 7 illegal: NOP (no register write)
+//   ALUI  (26) imm[8]=word[8]; imm8=word[7:0]: 0 ANDI Rd <= Rd & imm8,
+//              1 ORI Rd <= Rd | imm8
+//   ALUI2 (27) 0 XORI Rd <= Rd ^ imm8, 1 ADDI Rd <= (Rd + imm8) mod 256
+//   CMPI  (28) Rd unchanged (flag only, checked in loop_flag props)
 //   every other opcode (NOP, HALT, RET, BRANCH, SET, OUT, DELAY, WAIT,
-//   TEST-bit, OUTB, STORE, CMP, SCFG, STX, reserved 25-31): no register
-//   write. (XOR/ADD added 2026-10-23, the serial-engine opcodes 21-24
-//   2026-11-04 -- docs/serial_engine.md; parent edits.)
+//   TEST-bit, OUTB, STORE, CMP, SCFG, STX, CMPI, reserved 29-31): no
+//   register write. (XOR/ADD added 2026-10-23, the serial-engine opcodes
+//   21-24 2026-11-04 -- docs/serial_engine.md, ISA v2's 25-28 2026-12;
+//   parent edits.)
+// Memory writes in EXECUTE: STORE and STOREX only; STOREX's address,
+// data and strobe are checked here. JR's next fetch address is too.
 // Timing (docs/architecture.md Pipeline): single EXECUTE cycle for every
 // writer above; LOAD/LOADX issue the data address during EXECUTE and
 // their writeback "trails by exactly 1 cycle, into the following
@@ -60,6 +73,8 @@ module core_datapath_props (
     input wire        clk,
     input wire        rst_n,
     input wire [9:0]  mem_addr,
+    input wire        mem_we,
+    input wire [7:0]  mem_wdata,
     input wire [7:0]  mem_rdata,
     input wire [7:0]  ui_in_sync,
     input wire        pin_read,
@@ -107,6 +122,10 @@ module core_datapath_props (
   localparam OP_STX     = 5'd22;
   localparam OP_SRX     = 5'd23;
   localparam OP_SRD     = 5'd24;
+  localparam OP_RR      = 5'd25;
+  localparam OP_ALUI    = 5'd26;
+  localparam OP_ALUI2   = 5'd27;
+  localparam OP_CMPI    = 5'd28;
 
   // ======================================================================
   // Environment: genuine reset at step 0 (async reset). Free after.
@@ -133,6 +152,9 @@ module core_datapath_props (
   wire        g_bit7   = g_word[5];       // INB bit_select: 1 = bit7, 0 = bit0
   wire        g_right  = g_word[0];       // SHIFT direction: 1 = right
   wire [1:0]  g_lrd    = g_word[1:0];     // LOOP counter register
+  wire [2:0]  g_fn     = g_word[2:0];     // RR function
+  wire        g_sel    = g_word[8];       // ALUI/ALUI2/CMPI imm[8]
+  wire        g_jpg    = g_word[3];       // JR page bit
 
   wire [4:0]  cur_op   = entering ? g_op : cur_op_r;
   wire [1:0]  cur_rd   = entering ? g_rd : cur_rd_r;
@@ -157,6 +179,12 @@ module core_datapath_props (
   wire c_xor   = entering && (g_op == OP_XOR);
   wire c_add   = entering && (g_op == OP_ADD);
   wire c_srd   = entering && (g_op == OP_SRD);
+  wire c_rr    = entering && (g_op == OP_RR);
+  wire c_alui  = entering && (g_op == OP_ALUI);
+  wire c_alui2 = entering && (g_op == OP_ALUI2);
+  wire c_cmpi  = entering && (g_op == OP_CMPI);
+  wire c_storex = c_rr && (g_fn == 3'd4);
+  wire c_jr     = c_rr && (g_fn == 3'd5);
   // SRX completing with a byte: any cycle of its EXECUTE with one waiting
   wire c_srx   = in_exec && (cur_op == OP_SRX) && ser_rx_avail;
 
@@ -165,6 +193,8 @@ module core_datapath_props (
   reg       p_lx, p_load, p_loadx;
   reg [1:0] p_lx_rd;
   reg [7:0] p_lx_old;    // Rd's value before the writeback (cover only)
+  reg       p_jr;        // previous cycle was a JR commit
+  reg [8:0] p_jr_tgt;    // its spec target {word[3], Rs}
 
   // ----------------------------------------------------------------------
   // Spec-defined expected write for this cycle.
@@ -195,6 +225,18 @@ module core_datapath_props (
       exp_we = 1'b1; exp_data = old_rd + val_rs;
     end else if (c_srd) begin
       exp_we = 1'b1; exp_data = ser_rd_data;
+    end else if (c_rr && g_fn == 3'd0) begin
+      exp_we = 1'b1; exp_data = old_rd & val_rs;
+    end else if (c_rr && g_fn == 3'd1) begin
+      exp_we = 1'b1; exp_data = old_rd | val_rs;
+    end else if (c_rr && g_fn == 3'd2) begin
+      exp_we = 1'b1; exp_data = old_rd - val_rs;
+    end else if (c_rr && g_fn == 3'd3) begin
+      exp_we = 1'b1; exp_data = val_rs;
+    end else if (c_alui) begin
+      exp_we = 1'b1; exp_data = g_sel ? (old_rd | g_ldi) : (old_rd & g_ldi);
+    end else if (c_alui2) begin
+      exp_we = 1'b1; exp_data = g_sel ? (old_rd + g_ldi) : (old_rd ^ g_ldi);
     end else if (c_srx) begin
       exp_we = 1'b1; exp_addr = cur_rd; exp_data = ser_rx_byte;
     end else if (rst_n && p_lx && state == S_FETCH_LO) begin
@@ -216,6 +258,8 @@ module core_datapath_props (
       p_loadx  <= 1'b0;
       p_lx_rd  <= 2'd0;
       p_lx_old <= 8'd0;
+      p_jr     <= 1'b0;
+      p_jr_tgt <= 9'd0;
     end else begin
       p_valid  <= 1'b1;
       p_state  <= state;
@@ -228,6 +272,8 @@ module core_datapath_props (
       p_loadx  <= c_loadx;
       p_lx_rd  <= g_rd;
       p_lx_old <= old_rd;
+      p_jr     <= c_jr;
+      p_jr_tgt <= {g_jpg, val_rs};
     end
   end
 
@@ -244,7 +290,13 @@ module core_datapath_props (
       cover (entering && g_op == OP_CMP);
       cover (entering && g_op == OP_BRANCH);
       cover (entering && g_op == OP_NOP);
-      cover (entering && g_op >= 5'd25);
+      cover (entering && g_op >= 5'd29);
+      cover (c_storex);
+      cover (c_jr);
+      cover (c_rr && g_fn == 3'd6);
+      cover (c_rr && g_fn == 3'd7);
+      cover (c_cmpi &&  g_sel);
+      cover (c_cmpi && !g_sel);
       cover (entering && g_op == OP_STX);
       cover (in_exec && !entering && cur_op_r == OP_SRX && !ser_rx_avail);
       cover (in_exec && !entering && cur_op_r == OP_DELAY);
@@ -292,6 +344,21 @@ module core_datapath_props (
       cover (c_srx && entering && ser_rx_byte != old_rd);
       cover (c_loop && old_lp == 8'd0);
       cover (c_loop && old_lp >  8'd1);
+      // ISA v2 RR: AND/OR with operands where &, |, ^ all differ; SUB with
+      // and without borrow (Rd - Rs vs Rs - Rd differ); MOV with Rs != Rd
+      // values (Rd <= Rs vs Rs <= Rd / no write).
+      cover (c_rr && g_fn == 3'd0 && g_rd != g_rs && (old_rd & val_rs) != 8'd0 && old_rd != val_rs);
+      cover (c_rr && g_fn == 3'd1 && g_rd != g_rs && (old_rd & val_rs) != 8'd0 && old_rd != val_rs);
+      cover (c_rr && g_fn == 3'd2 && g_rd != g_rs && val_rs > old_rd);
+      cover (c_rr && g_fn == 3'd2 && g_rd != g_rs && val_rs < old_rd && val_rs != 8'd0);
+      cover (c_rr && g_fn == 3'd3 && g_rd != g_rs && val_rs != old_rd);
+      // ALUI/ALUI2 both selects, operands where the paired ops differ.
+      cover (c_alui  && !g_sel && (old_rd & g_ldi) != 8'd0 && old_rd != g_ldi);
+      cover (c_alui  &&  g_sel && (old_rd & g_ldi) != 8'd0 && old_rd != g_ldi);
+      cover (c_alui2 && !g_sel && (old_rd & g_ldi) != 8'd0 && old_rd != g_ldi);
+      cover (c_alui2 &&  g_sel && ({1'b0, old_rd} + {1'b0, g_ldi}) > 9'd255);
+      cover (c_alui2 &&  g_sel && old_rd != 8'd0 && g_ldi != 8'd0 && (old_rd & g_ldi) != 8'd0 &&
+             ({1'b0, old_rd} + {1'b0, g_ldi}) <= 9'd255);
       // Trailing writebacks.
       cover (state == S_FETCH_LO && p_load  && mem_rdata != p_lx_old);
       cover (state == S_FETCH_LO && p_loadx && mem_rdata != p_lx_old);
@@ -316,6 +383,32 @@ module core_datapath_props (
     if (c_inb) begin
       cover (g_pin != 3'd0);
       assert (pin_index == g_pin);
+    end
+    // STOREX (ISA v2): strobe, address 512 + Rs, data = Rd, in EXECUTE.
+    if (c_storex) begin
+      cover (val_rs != 8'd0 && g_rs != g_rd && old_rd != val_rs);
+      assert (mem_we);
+      assert (mem_addr == 10'd512 + {2'b0, val_rs});
+      assert (mem_wdata == old_rd);
+    end
+    // No other EXECUTE cycle writes memory: only STORE and STOREX.
+    if (in_exec && mem_we) begin
+      cover (c_storex);
+      cover (entering && g_op == OP_STORE);
+      assert (entering && (g_op == OP_STORE || (g_op == OP_RR && g_fn == 3'd4)));
+    end
+  end
+
+  // ======================================================================
+  // Property 4 -- JR (ISA v2): one EXECUTE cycle, next fetch at word
+  // {word[3], Rs}.
+  // ======================================================================
+  always @(posedge clk) begin
+    if (rst_n && p_jr) begin
+      cover (p_jr_tgt[8] && p_jr_tgt[7:0] != 8'd0);
+      cover (!p_jr_tgt[8] && p_jr_tgt[7:0] != 8'd0);
+      assert (state == S_FETCH_LO);
+      assert (mem_addr == {p_jr_tgt, 1'b0});
     end
   end
 
@@ -355,6 +448,8 @@ bind protocol_cpu_core core_datapath_props u_core_datapath_props (
     .clk       (clk),
     .rst_n     (rst_n),
     .mem_addr  (mem_addr),
+    .mem_we    (mem_we),
+    .mem_wdata (mem_wdata),
     .mem_rdata (mem_rdata),
     .ui_in_sync(ui_in_sync),
     .pin_read  (pin_read),

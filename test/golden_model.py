@@ -13,9 +13,11 @@ re-derived from prose) -- reuses isa_asm's opcode/cond/mode constants
 directly rather than redefining them, so the encoder and decoder can
 never silently drift apart.
 
-Scope: every opcode random_gen.py emits, which is now all 19 --
-NOP, HALT, RET, BRANCH (JMP/BEQ/BNE/CALL), LDI, SET, OUT, IN, SHIFT,
-DELAY, WAIT, TESTBIT, OUTB, INB, LOAD, STORE, LOOP, CMP, LOADX, XOR, ADD.
+Scope: every opcode random_gen.py emits -- all but the serial engine's
+four: NOP, HALT, RET, BRANCH (JMP/BEQ/BNE/CALL), LDI, SET, OUT, IN,
+SHIFT, DELAY, WAIT, TESTBIT, OUTB, INB, LOAD, STORE, LOOP, CMP, LOADX,
+XOR, ADD, and ISA v2's RR (AND/OR/SUB/MOV/STOREX/JR), ALUI (ANDI/ORI),
+ALUI2 (XORI/ADDI) and CMPI (CMPI/CMPLTI).
 WAIT/IN/INB depend on live external pin/bus state, not just internal
 architectural state -- io_stimulus.py is the scripted-external-
 stimulus-timeline this file's header used to call future work; see its
@@ -61,8 +63,11 @@ class SequencerState:
     pc: int = 0
     regs: list[int] = field(default_factory=lambda: [0, 0, 0, 0])
     flag: bool = False
-    retaddr: int = 0
-    return_valid: bool = False
+    # Return stack, top first (docs/isa.md Branch format): RET_DEPTH
+    # entries, ret_depth of them pending. retaddr/return_valid are the
+    # top entry and "anything pending", named as in core.v.
+    ret_stack: list[int] = field(default_factory=lambda: [0] * asm.RET_DEPTH)
+    ret_depth: int = 0
     illegal_op_flag: bool = False
     call_ret_misuse_flag: bool = False
     halted: bool = False
@@ -81,6 +86,14 @@ class SequencerState:
     def reset(cls) -> "SequencerState":
         """docs/architecture.md Pipeline "Reset values" section."""
         return cls()
+
+    @property
+    def retaddr(self) -> int:
+        return self.ret_stack[0]
+
+    @property
+    def return_valid(self) -> bool:
+        return self.ret_depth != 0
 
     def clone(self) -> "SequencerState":
         return deepcopy(self)
@@ -104,6 +117,9 @@ def _decode(word: int) -> dict:
         "loop_rd": word & 0x3,
         "rs": (word >> 7) & 0x3,
         "shift_dir": word & 0x1,
+        "rr_fn": word & 0x7,
+        "jr_page": (word >> 3) & 0x1,
+        "alui_sel": (word >> 8) & 0x1,
     }
 
 
@@ -151,10 +167,14 @@ def step(state: SequencerState, word: int, io_read=None, abs_cycle: int | None =
         return s, cycles
 
     elif op == asm.OP_RET:
-        next_pc = s.retaddr
-        if not s.return_valid:
+        # Pop: the stack shifts up, the bottom entry keeps its value.
+        # An orphan RET still jumps to the (stale) top entry.
+        next_pc = s.ret_stack[0]
+        s.ret_stack = s.ret_stack[1:] + s.ret_stack[-1:]
+        if s.ret_depth == 0:
             s.call_ret_misuse_flag = True
-        s.return_valid = False
+        else:
+            s.ret_depth -= 1
 
     elif op == asm.OP_BRANCH:
         cond = f["cond"]
@@ -165,10 +185,12 @@ def step(state: SequencerState, word: int, io_read=None, abs_cycle: int | None =
             or cond == asm.COND_CALL
         )
         if cond == asm.COND_CALL:
-            if s.return_valid:
+            # Push: a fifth pending address drops the oldest and flags misuse.
+            s.ret_stack = [(s.pc + 1) & 0x1FF] + s.ret_stack[:-1]
+            if s.ret_depth == asm.RET_DEPTH:
                 s.call_ret_misuse_flag = True
-            s.retaddr = (s.pc + 1) & 0x1FF
-            s.return_valid = True
+            else:
+                s.ret_depth += 1
         if taken:
             next_pc = f["addr"]
 
@@ -280,7 +302,46 @@ def step(state: SequencerState, word: int, io_read=None, abs_cycle: int | None =
         # seeing one is a harness bug, not something to guess at
         raise IllegalOpcode(f"serial-engine opcode {op} is not modelled (word {word:#06x})")
 
-    elif 25 <= op <= 31:
+    elif op == asm.OP_RR:
+        rd, rs, fn = f["rd"], f["rs"], f["rr_fn"]
+        a, b = s.regs[rd], s.regs[rs]
+        if fn == asm.RR_AND:
+            s.regs[rd] = a & b
+        elif fn == asm.RR_OR:
+            s.regs[rd] = a | b
+        elif fn == asm.RR_SUB:
+            s.regs[rd] = (a - b) & 0xFF
+            s.flag = b > a
+        elif fn == asm.RR_MOV:
+            s.regs[rd] = b
+        elif fn == asm.RR_STOREX:
+            s.data_mem[b] = a
+        elif fn == asm.RR_JR:
+            next_pc = (f["jr_page"] << 8) | b
+        else:
+            s.illegal_op_flag = True
+
+    elif op == asm.OP_ALUI:
+        rd = f["rd"]
+        if f["alui_sel"]:
+            s.regs[rd] |= f["ldi_value"]
+        else:
+            s.regs[rd] &= f["ldi_value"]
+
+    elif op == asm.OP_ALUI2:
+        rd = f["rd"]
+        if f["alui_sel"]:
+            total = s.regs[rd] + f["ldi_value"]
+            s.regs[rd] = total & 0xFF
+            s.flag = total > 0xFF
+        else:
+            s.regs[rd] ^= f["ldi_value"]
+
+    elif op == asm.OP_CMPI:
+        a, k = s.regs[f["rd"]], f["ldi_value"]
+        s.flag = (a < k) if f["alui_sel"] else (a == k)
+
+    elif 29 <= op <= 31:
         s.illegal_op_flag = True
 
     else:

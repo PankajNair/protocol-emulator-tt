@@ -45,6 +45,14 @@ Syntax (follows docs/isa.md's own examples):
     CMP Rd, Rs | LOADX Rd, Rs
     XOR Rd, Rs                    Rd = Rd ^ Rs (flag untouched)
     ADD Rd, Rs                    Rd = Rd + Rs mod 256, flag = carry out
+    AND | OR | MOV Rd, Rs         bitwise / copy (flag untouched)
+    SUB Rd, Rs                    Rd = Rd - Rs mod 256, flag = borrow (Rs > Rd)
+    STOREX Rd, Rs                 data[Rs] = Rd (data offsets 0-255)
+    JR Rs[, page]                 jump to word page*256 + Rs (page 0 or 1)
+    ANDI | ORI | XORI Rd, imm8    Rd op= imm8 (flag untouched)
+    ADDI Rd, imm8                 Rd = Rd + imm8 mod 256, flag = carry out
+    CMPI Rd, imm8                 flag = (Rd == imm8)
+    CMPLTI Rd, imm8               flag = (Rd < imm8), unsigned
     SCFG Rs, k | SRD Rd, k        serial engine config/command k <- Rs;
                                   Rd <- status/CRC byte k (docs/serial_engine.md)
     STX Rs                        queue Rs for transmission (blocks while full)
@@ -376,6 +384,24 @@ def assemble(text: str, defines: dict[str, int] | None = None, name: str = "<asm
             need(o, 2, where, f"{mn} Rd, Rs")
             enc = {"CMP": asm.cmp_, "LOADX": asm.loadx, "XOR": asm.xor_, "ADD": asm.add}[mn]
             w = enc(_reg(o[0], where), _reg(o[1], where))
+        elif mn in ("AND", "OR", "SUB", "MOV", "STOREX"):
+            need(o, 2, where, f"{mn} Rd, Rs")
+            enc = {"AND": asm.and_, "OR": asm.or_, "SUB": asm.sub, "MOV": asm.mov, "STOREX": asm.storex}[mn]
+            w = enc(_reg(o[0], where), _reg(o[1], where))
+        elif mn == "JR":
+            need(o, (1, 2), where, "JR Rs[, page]")
+            page = val(o[1], where) if len(o) == 2 else 0
+            if page not in (0, 1):
+                raise AsmError(f"{where}: JR page must be 0 (words 0-255) or 1 (256-511)")
+            w = asm.jr(_reg(o[0], where), page)
+        elif mn in ("ANDI", "ORI", "XORI", "ADDI", "CMPI", "CMPLTI"):
+            need(o, 2, where, f"{mn} Rd, imm8")
+            v = val(o[1], where)
+            if not 0 <= v <= 255:
+                raise AsmError(f"{where}: {mn} value {v} out of range 0-255")
+            enc = {"ANDI": asm.andi, "ORI": asm.ori, "XORI": asm.xori, "ADDI": asm.addi,
+                   "CMPI": asm.cmpi, "CMPLTI": asm.cmplti}[mn]
+            w = enc(_reg(o[0], where), v)
         elif mn in ("SCFG", "SRD"):
             need(o, 2, where, f"{mn} R, k")
             k = val(o[1], where)

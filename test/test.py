@@ -485,6 +485,186 @@ async def test_add_carry(dut):
 
 
 @cocotb.test()
+async def test_rr_and_or_mov(dut):
+    """AND, OR and MOV (RR functions 0, 1, 3) write Rd and leave the flag
+    alone (docs/isa.md RR row): a set flag survives all three."""
+    prog = asm.assemble([
+        (None, lambda L: asm.ldi(0, 0xCA)),
+        (None, lambda L: asm.ldi(1, 0x5F)),
+        (None, lambda L: asm.cmp_(0, 0)),           # flag = 1
+        (None, lambda L: asm.mov(2, 0)),            # R2 = 0xCA
+        (None, lambda L: asm.and_(2, 1)),           # R2 = 0x4A
+        (None, lambda L: asm.out(2)),
+        (None, lambda L: asm.mov(3, 0)),
+        (None, lambda L: asm.or_(3, 1)),            # R3 = 0xDF
+        (None, lambda L: asm.beq(L["ok"])),
+        (None, lambda L: asm.halt()),
+        ("ok", lambda L: asm.out(3)),
+        (None, lambda L: asm.mov(0, 1)),            # R0 = 0x5F, R1 unchanged
+        (None, lambda L: asm.add(0, 1)),            # 0xBE
+        (None, lambda L: asm.out(0)),
+        (None, lambda L: asm.halt()),
+    ])
+    await reset_and_boot(dut, prog)
+    await run_to_value(dut, 0x4A)
+    await run_to_value(dut, 0xDF)
+    await run_to_value(dut, 0xBE)
+    dut._log.info("AND/OR/MOV results and flag preservation correct")
+
+
+@cocotb.test()
+async def test_rr_sub_borrow(dut):
+    """SUB Rd, Rs writes (Rd - Rs) mod 256 and sets the flag to the
+    borrow (Rs > Rd): 0x10 - 0x20 = 0xF0 borrow 1, 0x30 - 0x30 = 0 borrow
+    0, 0x30 - 0x10 = 0x20 borrow 0."""
+    prog = asm.assemble([
+        (None, lambda L: asm.ldi(0, 0x10)),
+        (None, lambda L: asm.ldi(1, 0x20)),
+        (None, lambda L: asm.sub(0, 1)),            # 0xF0, borrow
+        (None, lambda L: asm.beq(L["b1"])),
+        (None, lambda L: asm.halt()),
+        ("b1", lambda L: asm.out(0)),
+        (None, lambda L: asm.ldi(0, 0x30)),
+        (None, lambda L: asm.ldi(2, 0x30)),
+        (None, lambda L: asm.sub(0, 2)),            # 0, no borrow (equal)
+        (None, lambda L: asm.bne(L["b0"])),
+        (None, lambda L: asm.halt()),
+        ("b0", lambda L: asm.ldi(0, 0x30)),
+        (None, lambda L: asm.ldi(3, 0x10)),
+        (None, lambda L: asm.sub(0, 3)),            # 0x20, no borrow
+        (None, lambda L: asm.bne(L["b2"])),
+        (None, lambda L: asm.halt()),
+        ("b2", lambda L: asm.out(0)),
+        (None, lambda L: asm.halt()),
+    ])
+    await reset_and_boot(dut, prog)
+    await run_to_value(dut, 0xF0)
+    await run_to_value(dut, 0x20)
+    dut._log.info("SUB result and borrow flag correct")
+
+
+@cocotb.test()
+async def test_alu_immediates(dut):
+    """ANDI, ORI, XORI leave the flag alone; ADDI sets it to the carry
+    out (docs/isa.md ALUI/ALUI2 rows)."""
+    prog = asm.assemble([
+        (None, lambda L: asm.ldi(1, 0xB7)),
+        (None, lambda L: asm.cmp_(1, 1)),           # flag = 1
+        (None, lambda L: asm.andi(1, 0x3C)),        # 0x34
+        (None, lambda L: asm.ori(1, 0x81)),         # 0xB5
+        (None, lambda L: asm.xori(1, 0xFF)),        # 0x4A
+        (None, lambda L: asm.beq(L["kept"])),
+        (None, lambda L: asm.halt()),
+        ("kept", lambda L: asm.out(1)),
+        (None, lambda L: asm.addi(1, 0xC0)),        # 0x0A, carry
+        (None, lambda L: asm.beq(L["c1"])),
+        (None, lambda L: asm.halt()),
+        ("c1", lambda L: asm.out(1)),
+        (None, lambda L: asm.addi(1, 0x05)),        # 0x0F, no carry
+        (None, lambda L: asm.bne(L["c0"])),
+        (None, lambda L: asm.halt()),
+        ("c0", lambda L: asm.out(1)),
+        (None, lambda L: asm.halt()),
+    ])
+    await reset_and_boot(dut, prog)
+    await run_to_value(dut, 0x4A)
+    await run_to_value(dut, 0x0A)
+    await run_to_value(dut, 0x0F)
+    dut._log.info("ANDI/ORI/XORI/ADDI results and flags correct")
+
+
+@cocotb.test()
+async def test_cmpi(dut):
+    """CMPI sets flag = (Rd == imm8), CMPLTI flag = (Rd < imm8) unsigned;
+    neither writes Rd. Both polarities of each, and the CMPLTI boundary
+    (Rd == imm8 is not less than)."""
+    prog = asm.assemble([
+        (None, lambda L: asm.ldi(2, 0x80)),
+        (None, lambda L: asm.cmpi(2, 0x80)),
+        (None, lambda L: asm.bne(L["bad"])),        # equal: flag 1
+        (None, lambda L: asm.cmpi(2, 0x81)),
+        (None, lambda L: asm.beq(L["bad"])),        # not equal: flag 0
+        (None, lambda L: asm.cmplti(2, 0x81)),
+        (None, lambda L: asm.bne(L["bad"])),        # 0x80 < 0x81: flag 1
+        (None, lambda L: asm.cmplti(2, 0x80)),
+        (None, lambda L: asm.beq(L["bad"])),        # 0x80 < 0x80 false
+        (None, lambda L: asm.cmplti(2, 0x7F)),
+        (None, lambda L: asm.beq(L["bad"])),        # unsigned: 0x80 > 0x7F
+        (None, lambda L: asm.out(2)),               # Rd untouched: 0x80
+        (None, lambda L: asm.halt()),
+        ("bad", lambda L: asm.ldi(0, 0xEE)),
+        (None, lambda L: asm.out(0)),
+        (None, lambda L: asm.halt()),
+    ])
+    await reset_and_boot(dut, prog)
+    await run_to_value(dut, 0x80)
+    dut._log.info("CMPI/CMPLTI flags correct, Rd untouched")
+
+
+@cocotb.test()
+async def test_storex(dut):
+    """STOREX Rd, Rs writes Rd to data offset Rs (byte 512 + Rs); LOAD and
+    LOADX read it back. Fills offsets 40..43 in a loop with an index
+    register, which STORE's fixed address could not do."""
+    prog = asm.assemble([
+        (None, lambda L: asm.ldi(3, 0)),
+        (None, lambda L: asm.store(3, 44)),         # the byte past the run, cleared
+        (None, lambda L: asm.ldi(1, 40)),           # index
+        (None, lambda L: asm.ldi(0, 0x61)),         # value
+        (None, lambda L: asm.ldi(2, 4)),            # count
+        ("lp", lambda L: asm.storex(0, 1)),
+        (None, lambda L: asm.addi(1, 1)),
+        (None, lambda L: asm.addi(0, 1)),
+        (None, lambda L: asm.loop_(L["lp"], 2)),
+        (None, lambda L: asm.load(3, 42)),          # 0x63
+        (None, lambda L: asm.out(3)),
+        (None, lambda L: asm.ldi(1, 43)),
+        (None, lambda L: asm.loadx(3, 1)),          # 0x64
+        (None, lambda L: asm.out(3)),
+        (None, lambda L: asm.load(3, 44)),          # still 0
+        (None, lambda L: asm.addi(3, 0x70)),
+        (None, lambda L: asm.out(3)),
+        (None, lambda L: asm.halt()),
+    ])
+    await reset_and_boot(dut, prog)
+    await run_to_value(dut, 0x63)
+    await run_to_value(dut, 0x64)
+    await run_to_value(dut, 0x70)
+    dut._log.info("STOREX wrote the indexed bytes and nothing past them")
+
+
+@cocotb.test()
+async def test_jr_jump_table(dut):
+    """JR Rs jumps to word page*256 + Rs (docs/isa.md RR row): a jump
+    table dispatched on a computed index, then a JR into page 1 (words
+    256-511) and back."""
+    entries = [
+        (None, lambda L: asm.ldi(1, L["t0"] + 2)),  # computed target: third table slot
+        (None, lambda L: asm.jr(1)),
+        (None, lambda L: asm.halt()),
+        ("t0", lambda L: asm.halt()),
+        (None, lambda L: asm.halt()),
+        (None, lambda L: asm.ldi(0, 0xC2)),
+        (None, lambda L: asm.out(0)),
+        (None, lambda L: asm.ldi(1, 300 - 256)),
+        (None, lambda L: asm.jr(1, 1)),             # to word 300
+        (None, lambda L: asm.halt()),
+        ("back", lambda L: asm.ldi(0, 0xC4)),
+        (None, lambda L: asm.out(0)),
+        (None, lambda L: asm.halt()),
+    ]
+    prog = asm.assemble(entries)
+    labels = {"back": 10}
+    prog += [asm.nop()] * (300 - len(prog))
+    prog += [asm.ldi(0, 0xC3), asm.out(0), asm.ldi(1, labels["back"]), asm.jr(1, 0)]
+    await reset_and_boot(dut, prog)
+    await run_to_value(dut, 0xC2)
+    await run_to_value(dut, 0xC3)
+    await run_to_value(dut, 0xC4)
+    dut._log.info("JR jump table and page 1 round trip correct")
+
+
+@cocotb.test()
 async def test_shift(dut):
     """SHIFT left and right both work, in that order (both directions
     verified via the sequence they appear on uo_out, not just the
@@ -680,12 +860,15 @@ async def test_testbit(dut):
 
 @cocotb.test()
 async def test_illegal_opcode(dut):
-    """An unassigned opcode value (25) decodes as NOP -- execution
-    continues normally past it, not stuck or crashed."""
+    """An unassigned opcode value (29) and an unassigned RR function (6)
+    decode as NOP -- execution continues normally past them, not stuck
+    or crashed, and the RR one writes no register."""
     prog = [
         asm.ldi(0, 0x11),
         asm.out(0),
-        asm.raw(25),
+        asm.raw(29),
+        asm._rr(0, 1, 6),
+        asm.out(0),          # still 0x11
         asm.ldi(0, 0x22),
         asm.out(0),
         asm.halt(),
@@ -693,7 +876,7 @@ async def test_illegal_opcode(dut):
     await reset_and_boot(dut, prog)
     await run_to_value(dut, 0x11)
     await run_to_value(dut, 0x22)
-    dut._log.info("Execution continued normally past an unassigned opcode")
+    dut._log.info("Execution continued normally past an unassigned opcode and RR function")
 
 
 @cocotb.test()
@@ -711,42 +894,102 @@ async def test_in(dut):
 
 
 @cocotb.test()
-async def test_call_ret_nested_misuse_flag(dut):
-    """A nested CALL (executed while a return address is already pending)
-    silently overwrites `retaddr` rather than being protected or nesting
-    (docs/isa.md Branch format section's 'no return stack' limitation) --
-    and sets the sticky `call_ret_misuse_flag` (formal/debug-visibility
-    only per isa.md, no opcode can read it -- 'now diagnosable, not just
-    documented'). Confirmed two ways: behaviorally (RET returns to the
-    INNER call's continuation, not the outer one -- proof the outer
-    return address was actually lost, not just theoretically at risk)
-    and via direct hierarchical probe of the sticky flag itself, the
-    same debug-probe access test_hierarchy_smoke.py already established
-    works identically on icarus/verilator."""
+async def test_call_ret_nested_four_deep(dut):
+    """CALL/RET nest four deep (docs/isa.md Branch format: a 4-entry
+    return stack). Each level outputs a marker on the way in and on the
+    way back out, so a lost or wrong return address shows up as a
+    missing or out-of-order marker; no misuse is flagged."""
     prog = asm.assemble([
-        (None, lambda L: asm.call(L["sub1"])),
-        (None, lambda L: asm.halt()),          # outer return address -- poison, unreachable if the overwrite is real
-        ("sub1", lambda L: asm.call(L["sub2"])),
-        (None, lambda L: asm.ldi(0, 0x5E)),     # inner return lands here, not at the poison HALT above
-        (None, lambda L: asm.out(0)),
-        (None, lambda L: asm.halt()),
-        ("sub2", lambda L: asm.ret()),
+        (None, lambda L: asm.call(L["s1"])),
+        (None, lambda L: asm.ldi(0, 0xA0)), (None, lambda L: asm.out(0)), (None, lambda L: asm.halt()),
+        ("s1", lambda L: asm.call(L["s2"])),
+        (None, lambda L: asm.ldi(0, 0xA1)), (None, lambda L: asm.out(0)), (None, lambda L: asm.ret()),
+        ("s2", lambda L: asm.call(L["s3"])),
+        (None, lambda L: asm.ldi(0, 0xA2)), (None, lambda L: asm.out(0)), (None, lambda L: asm.ret()),
+        ("s3", lambda L: asm.call(L["s4"])),
+        (None, lambda L: asm.ldi(0, 0xA3)), (None, lambda L: asm.out(0)), (None, lambda L: asm.ret()),
+        ("s4", lambda L: asm.ldi(0, 0xA4)), (None, lambda L: asm.out(0)), (None, lambda L: asm.ret()),
     ])
     await reset_and_boot(dut, prog)
-    core = None if GL else dut.user_project.u_core
-    await run_to_value(dut, 0x5E)
+    for v in (0xA4, 0xA3, 0xA2, 0xA1, 0xA0):
+        await run_to_value(dut, v)
     if GL:
-        return  # behavioral half (return lands at the inner continuation) checked above
-    assert int(core.call_ret_misuse_flag.value) == 1, "nested CALL (return_valid already 1) should have set the sticky misuse flag"
-    assert int(core.return_valid.value) == 0, "RET should have cleanly consumed the (overwritten) pending return"
-    dut._log.info("nested CALL overwrote the outer return address and set call_ret_misuse_flag, as documented")
+        return
+    core = dut.user_project.u_core
+    assert int(core.call_ret_misuse_flag.value) == 0, "four nested CALLs are within the stack depth"
+    assert int(core.return_valid.value) == 0, "every return address consumed"
+    dut._log.info("four nested CALL/RET pairs returned in order")
+
+
+@cocotb.test()
+async def test_call_ret_stack_high_addresses(dut):
+    """Every return-stack entry holds full 9-bit addresses, both ways: a
+    4-deep chain called from words 390+ (bits 8 and 7 set in every entry)
+    returns in order, then a 4-deep chain from low words replaces them."""
+    def chain(tag, base_out):
+        return [
+            (f"{tag}0", lambda L: asm.call(L[f"{tag}1"])),
+            (None, lambda L, v=base_out: asm.ldi(0, v)), (None, lambda L: asm.out(0)), (None, lambda L: asm.ret()),
+            (f"{tag}1", lambda L: asm.call(L[f"{tag}2"])),
+            (None, lambda L: asm.ret()),
+            (f"{tag}2", lambda L: asm.call(L[f"{tag}3"])),
+            (None, lambda L: asm.ret()),
+            (f"{tag}3", lambda L, v=base_out + 1: asm.ldi(0, v)),
+            (None, lambda L: asm.out(0)),
+            (None, lambda L: asm.ret()),
+        ]
+    low = asm.assemble([
+        (None, lambda L: asm.jmp(390)),
+        ("lo", lambda L: asm.call(L["l0"])),
+        (None, lambda L: asm.halt()),
+    ] + chain("l", 0xD0))
+    high = asm.assemble([
+        (None, lambda L: asm.call(L["h0"])),
+        (None, lambda L: asm.jmp(1)),               # back to page 0: "lo"
+    ] + chain("h", 0xE0), origin=390)
+    prog = low + [asm.nop()] * (390 - len(low)) + high
+    await reset_and_boot(dut, prog)
+    for v in (0xE1, 0xE0, 0xD1, 0xD0):
+        await run_to_value(dut, v, max_cycles=400)
+    if not GL:
+        assert int(dut.user_project.u_core.call_ret_misuse_flag.value) == 0
+    dut._log.info("4-deep chains from words 390+ and from page 0 both returned in order")
+
+
+@cocotb.test()
+async def test_call_ret_fifth_call_overflows(dut):
+    """A fifth pending CALL drops the oldest return address and sets the
+    sticky misuse flag (docs/isa.md Branch format). The four newest still
+    return in order; the fifth RET finds the stack empty, so it is an
+    orphan RET and jumps to the stale bottom entry (s1's continuation)."""
+    prog = asm.assemble([
+        (None, lambda L: asm.call(L["s1"])),
+        (None, lambda L: asm.halt()),            # dropped return address -- never reached
+        ("s1", lambda L: asm.call(L["s2"])),
+        ("r1", lambda L: asm.ldi(0, 0xB1)), (None, lambda L: asm.out(0)), (None, lambda L: asm.ret()),
+        ("s2", lambda L: asm.call(L["s3"])),
+        (None, lambda L: asm.ldi(0, 0xB2)), (None, lambda L: asm.out(0)), (None, lambda L: asm.ret()),
+        ("s3", lambda L: asm.call(L["s4"])),
+        (None, lambda L: asm.ldi(0, 0xB3)), (None, lambda L: asm.out(0)), (None, lambda L: asm.ret()),
+        ("s4", lambda L: asm.call(L["s5"])),
+        (None, lambda L: asm.ldi(0, 0xB4)), (None, lambda L: asm.out(0)), (None, lambda L: asm.ret()),
+        ("s5", lambda L: asm.ldi(0, 0xB5)), (None, lambda L: asm.out(0)), (None, lambda L: asm.ret()),
+    ])
+    await reset_and_boot(dut, prog)
+    for v in (0xB5, 0xB4, 0xB3, 0xB2, 0xB1):
+        await run_to_value(dut, v)
+    if GL:
+        return
+    core = dut.user_project.u_core
+    assert int(core.call_ret_misuse_flag.value) == 1, "the fifth pending CALL should have set the sticky misuse flag"
+    dut._log.info("fifth nested CALL dropped the oldest return address and flagged misuse")
 
 
 @cocotb.test(skip=GL)  # observes only an internal flag
 async def test_ret_without_call_misuse_flag(dut):
     """An 'orphan' RET -- executed with no pending return address
-    (return_valid=0) -- silently jumps to the return-address register's
-    reset value, 0 (docs/isa.md Branch format section), and sets the same
+    (return_valid=0) -- silently jumps to the return stack's top entry,
+    here its reset value, 0 (docs/isa.md Branch format section), and sets the same
     sticky call_ret_misuse_flag. Confirmed via direct hierarchical probe;
     the flag has no opcode-visible port by design."""
     prog = [asm.ret()]  # address 0: orphan RET, no CALL has ever executed
@@ -760,7 +1003,7 @@ async def test_ret_without_call_misuse_flag(dut):
 
 @cocotb.test(skip=GL)  # observes only an internal flag; behavior covered by test_illegal_opcode
 async def test_illegal_opcode_sets_flag(dut):
-    """An unassigned opcode (25) decodes as NOP for execution purposes
+    """An unassigned opcode (29) decodes as NOP for execution purposes
     (already covered by test_illegal_opcode) but ALSO sets the sticky
     illegal_op_flag (docs/isa.md Undefined opcode behavior) -- confirmed
     via direct hierarchical probe, since firmware cannot observe this
@@ -768,16 +1011,38 @@ async def test_illegal_opcode_sets_flag(dut):
     prog = [
         asm.ldi(0, 0x11),
         asm.out(0),
-        asm.raw(25),
+        asm.raw(29),
         asm.halt(),
     ]
     await reset_and_boot(dut, prog)
     core = dut.user_project.u_core
     await run_to_value(dut, 0x11)
     assert int(core.illegal_op_flag.value) == 0, "flag should still be clear before the illegal opcode executes"
-    await ClockCycles(dut.clk, 10)  # let the raw(25) instruction finish its EXECUTE cycle
-    assert int(core.illegal_op_flag.value) == 1, "unassigned opcode 25 should have set the sticky illegal_op_flag"
+    await ClockCycles(dut.clk, 10)  # let the raw(29) instruction finish its EXECUTE cycle
+    assert int(core.illegal_op_flag.value) == 1, "unassigned opcode 29 should have set the sticky illegal_op_flag"
     dut._log.info("illegal opcode correctly set illegal_op_flag while still executing as NOP")
+
+
+@cocotb.test(skip=GL)  # observes only an internal flag; behavior covered by test_illegal_opcode
+async def test_illegal_rr_function_sets_flag(dut):
+    """RR function codes 6 and 7 are illegal (docs/isa.md Reg-reg format):
+    NOP for execution, but they set the sticky illegal_op_flag; the legal
+    functions around them do not."""
+    prog = [
+        asm.ldi(0, 0x11),
+        asm.mov(1, 0),      # legal RR functions first
+        asm.sub(1, 0),
+        asm.out(0),
+        asm._rr(0, 1, 7),
+        asm.halt(),
+    ]
+    await reset_and_boot(dut, prog)
+    core = dut.user_project.u_core
+    await run_to_value(dut, 0x11)
+    assert int(core.illegal_op_flag.value) == 0, "legal RR functions must not set the illegal flag"
+    await ClockCycles(dut.clk, 10)
+    assert int(core.illegal_op_flag.value) == 1, "RR function 7 should have set the sticky illegal_op_flag"
+    dut._log.info("illegal RR function set illegal_op_flag; legal ones did not")
 
 
 @cocotb.test()

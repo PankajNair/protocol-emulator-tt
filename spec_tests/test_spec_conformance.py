@@ -991,15 +991,17 @@ async def test_call_ret_and_flag(dut):
 
 
 @cocotb.test()
-async def test_nested_call_overwrites_return(dut):
-    """isa.md: 'A second CALL while one return address is already pending
-    silently overwrites it -- no protection'. Outer->inner->RET returns
-    after the inner CALL; the outer RET then returns there again (the
-    register still holds it), looping forever; the main path (0x11) is
-    never reached.
-    ASSUMPTION: RET does not clear the return-address register (isa.md: an
-    orphan RET jumps to 'whatever the return-address register happens to
-    hold')."""
+async def test_nested_call_returns_through_stack(dut):
+    """isa.md Branch format (ISA v2): 'CALL/RET: a 4-entry return stack ...
+    CALL pushes its own address + 1 and jumps; RET pops the top entry and
+    jumps to it. Subroutines may therefore nest four deep'.
+    (Pass 5 change: this test was test_nested_call_overwrites_return, which
+    expected the v1 'second CALL ... silently overwrites it' loop; isa.md ISA
+    v2 now says 'until then a single return-address register' and 'every v1
+    program runs unchanged -- except one that nested CALLs on purpose and
+    relied on the overwrite'.) Outer->inner->RET returns after the inner
+    CALL (0x22, one marker pulse), the outer RET then returns to main
+    (0x11, HALT): exactly one pulse, no loop."""
     chip = await new_chip(dut)
     a = Asm()
     a.set(0, 0, PP)
@@ -1015,17 +1017,20 @@ async def test_nested_call_overwrites_return(dut):
     a.ret()
     await chip.run(a)
     await chip.clk(600)
-    assert chip.uo_hist() == [0x22], f"uo history {chip.uo_hist()} (0x11 = return stack behaviour)"
+    assert chip.uo_hist() == [0x22, 0x11], f"uo history {chip.uo_hist()} (spec: 0x22 then 0x11)"
     rises = [c for (c, s) in chip.pin_edges(0) if s == "1"]
-    assert len(rises) >= 10, f"loop not repeating: {len(rises)} marker pulses"
+    assert len(rises) == 1, f"{len(rises)} marker pulses, spec 1 (outer RET must reach main)"
 
 
 @cocotb.test()
 async def test_orphan_ret_jumps_to_reset_return_address(dut):
-    """isa.md: orphan RET 'would otherwise silently jump to whatever the
-    return-address register happens to hold (its reset value, 0, if nothing's
-    ever called yet)'; architecture.md: return-address register resets to 0.
-    SET/SET/RET from word 0 therefore repeats with a 9-cycle period."""
+    """isa.md Branch format (ISA v2): an orphan RET 'still jumps to the top
+    entry's stale value (0 if nothing was ever called) and leaves the count
+    at 0'; 'Reset: all four entries 0, nothing pending' (architecture.md
+    Reset values: 'return stack entries=0 and none pending'). SET/SET/RET
+    from word 0 therefore repeats with a 9-cycle period. (Pass 5: docstring
+    re-cited from the v1 'return-address register' text; behaviour
+    unchanged.)"""
     chip = await new_chip(dut)
     a = Asm()
     a.set(0, 1, PP)
@@ -1138,8 +1143,9 @@ async def test_halt_freezes_everything(dut):
 @cocotb.test()
 async def test_reserved_opcodes_execute_as_nop(dut):
     """isa.md: 'Reserved/unused opcode encodings execute as NOP'; opcode
-    table '25-31 reserved ... Executes as NOP' (21-24 are the serial
-    engine's since 2026-11-04 and are tested below). Each reserved opcode (with
+    table '29-31 reserved ... Executes as NOP' (21-24 are the serial
+    engine's since 2026-11-04 and 25-28 ISA v2's since 2026-12, both tested
+    below; pass 5 narrowed RESERVED_OPS from 25-31). Each reserved opcode (with
     all-ones and all-zeros operand bits) leaves R0-R3, the flag and the pins
     untouched, falls through to the next word and takes 3 cycles
     (architecture.md: NOP is 3 cycles). The sticky illegal-opcode flag is
@@ -1202,9 +1208,9 @@ def _uniform_cases():
         ("LOOP falls through", lambda a: a.ldi(1, 1), lambda a: a.loop(1, "far"), None),
         ("LOOP taken", lambda a: a.ldi(1, 2), lambda a: nopskip(a, lambda x: x.loop(1, "tgt")), None),
         ("DELAY 0", None, lambda a: a.delay(0, 0), None),
-        # isa.md: reserved range is now `25-31` (parent edit 2026-11-04:
-        # 21-24 became the serial engine's opcodes).
-        ("reserved 25", None, lambda a: a.raw(enc_0op(25, 0x7FF)), None),
+        # isa.md: reserved range is now `29-31` (21-24 the serial engine's,
+        # 25-28 ISA v2's; pass 5 changed this case from opcode 25).
+        ("reserved 29", None, lambda a: a.raw(enc_0op(29, 0x7FF)), None),
         # isa.md rows 19/20 are reg-reg ops; architecture.md: 'Uniform 3
         # cycles/instruction for everything -- ... register ops, all of it'.
         ("XOR", None, lambda a: a.xor(1, 2), None),
@@ -3486,7 +3492,7 @@ async def test_code_stored_into_data_region_executes(dut):
 
 @cocotb.test()
 async def test_pc_wraps_from_511_to_0(dut):
-    """isa.md: 'the PC, the CALL return register and next-PC are all 9
+    """isa.md: 'the PC, the return stack entries and next-PC are all 9
     bits'. ASSUMPTION: falling through word 511 therefore wraps to word 0
     (not stated in words). Word 0-7 count passes in R1; word 511 is a NOP."""
     chip = await new_chip(dut)
@@ -3503,3 +3509,1003 @@ async def test_pc_wraps_from_511_to_0(dut):
     a.nop()
     await chip.run(a)
     assert await chip.wait_uo(2, timeout=2000) == [1, 2]
+
+
+# ===========================================================================
+# ISA v2 (isa.md "ISA v2", rows 25-28, Reg-reg format function field,
+# Reg+immediate sel bit, Branch format 4-entry return stack) -- pass 5
+# ===========================================================================
+# Spec text these tests rely on (isa.md unless noted):
+#  * Row 25 RR: 'AND Rd <= Rd & Rs; OR Rd <= Rd | Rs; SUB Rd <= (Rd - Rs)
+#    mod 256, flag = borrow (1 iff Rs > Rd, unsigned -- so SUB/BEQ is
+#    "branch if less than"); MOV Rd <= Rs; STOREX writes Rd to data memory
+#    at 512 + Rs ...; JR jumps to word word[3]*256 + Rs ... Only SUB touches
+#    the flag. Functions 6 and 7: NOP + illegal-opcode flag.'
+#  * Reg-reg format: 'function field in word[2:0] ... JR also uses word[3]
+#    as its page bit. word[6:4], and word[3] for the other functions, are
+#    ignored.'
+#  * Rows 26-28: ANDI/ORI (flag untouched), XORI (flag untouched)/ADDI
+#    (flag = carry out, as ADD), CMPI flag = (Rd == imm8) / CMPLTI flag =
+#    (Rd < imm8) unsigned, 'Rd unchanged'.
+#  * ISA v2: 'nothing existing changed encoding or meaning, so every v1
+#    program runs unchanged -- except one that nested CALLs on purpose'.
+#  * architecture.md: 'Uniform 3 cycles/instruction for everything -- ...
+#    register ops, all of it'; 'STOREX (ISA v2) is STORE with the address
+#    taken from Rs, same single-cycle write'.
+# The sticky illegal-opcode and return-stack misuse flags are 'not
+# firmware-readable' and not on a pin; they are not tested.
+
+from spec_helpers import (ref_v2, enc_rrf, enc_ri_sel, V2,  # noqa: E402
+                          RR_ILLEGAL_FNS)
+
+V2_EMIT = {
+    "and": lambda a, rd, rs, y: a.and_(rd, rs),
+    "or": lambda a, rd, rs, y: a.or_(rd, rs),
+    "sub": lambda a, rd, rs, y: a.sub(rd, rs),
+    "mov": lambda a, rd, rs, y: a.mov(rd, rs),
+    "andi": lambda a, rd, rs, y: a.andi(rd, y),
+    "ori": lambda a, rd, rs, y: a.ori(rd, y),
+    "xori": lambda a, rd, rs, y: a.xori(rd, y),
+    "addi": lambda a, rd, rs, y: a.addi(rd, y),
+    "cmpi": lambda a, rd, rs, y: a.cmpi(rd, y),
+    "cmplti": lambda a, rd, rs, y: a.cmplti(rd, y),
+}
+
+
+def _emit_v2_case(a, i, op, rd, rs, x, y, pre_flag, emit=None):
+    """rs is None for the reg+imm ops (y is then imm8). Presets the flag to
+    pre_flag (CMP), loads operands with LDI (not a flag writer), runs the op,
+    then reports (0x10*(i%16)) | flag, Rd and (if distinct) Rs."""
+    used = [rd] if rs is None else [rd, rs]
+    s, t = _others(*used)[:2]
+    if pre_flag:
+        a.cmp(s, s)
+    else:
+        a.ldi(s, 0); a.ldi(t, 1)
+        a.cmp(s, t)
+    a.ldi(rd, x)
+    if rs is not None and rs != rd:
+        a.ldi(rs, y)
+    (emit or V2_EMIT[op])(a, rd, rs, y)
+    fw_out_flag(a, s, 0x10 * (i % 16))
+    fw_ack(a)
+    fw_send(a, rd)
+    if rs is not None and rs != rd:
+        fw_send(a, rs)
+
+
+def _expect_v2_case(i, op, rd, rs, x, y, pre_flag):
+    if rs is not None and rs == rd:
+        y = x
+    res, f = ref_v2(op, x, y)
+    flag = pre_flag if f is None else f
+    out = [0x10 * (i % 16) | flag, res]
+    if rs is not None and rs != rd:
+        out.append(y)                       # Rs is only read
+    return out
+
+
+async def _run_v2_cases(chip, op, cases, chunk=8, emit=None):
+    fails = []
+    for base in range(0, len(cases), chunk):
+        part = cases[base:base + chunk]
+        a = Asm()
+        exp = []
+        for j, c in enumerate(part):
+            _emit_v2_case(a, base + j, op, *c, emit=emit)
+            exp.append(_expect_v2_case(base + j, op, *c))
+        a.halt()
+        assert len(a.words()) <= 256, "harness bug: program exceeds program space"
+        await chip.run(a)
+        for c, e in zip(part, exp):
+            got = await chip.host_read_n(len(e))
+            if got != e:
+                fails.append((op, c, [hex(v) for v in got], [hex(v) for v in e]))
+    return fails
+
+
+def _flag_opposite(op, x, y, rd, rs):
+    """Preset the flag to the opposite of the op's result for writers, so the
+    op must write it in both directions; alternate for non-writers."""
+    if rs is not None and rs == rd:
+        y = x
+    _r, f = ref_v2(op, x, y)
+    return None if f is None else 1 - f
+
+
+@cocotb.test()
+async def test_v2_and_or_values(dut):
+    """isa.md row 25: 'AND Rd <= Rd & Rs; OR Rd <= Rd | Rs ... Only SUB
+    touches the flag' (also Branch format: 'LOOP/SHIFT/XOR/AND/OR/MOV/ANDI/
+    ORI/XORI are locked to not touch the flag'). Pre-flag alternates and must
+    survive, including zero results (no zero flag). Edge values 0x00/0xFF,
+    complements, single bits, Rd == Rs (identity)."""
+    chip = await new_chip(dut)
+    vals = [(0, 1, 0x00, 0x00), (0, 1, 0xFF, 0xFF), (2, 3, 0xA5, 0x5A), (3, 2, 0xFF, 0x00),
+            (1, 0, 0x80, 0x81), (0, 2, 0x0F, 0x3C), (1, 3, 0x7F, 0x80), (2, 2, 0xC3, None),
+            (3, 0, 0x00, 0xFF), (1, 1, 0x00, None)]
+    fails = []
+    for op in ("and", "or"):
+        cases = [(rd, rs, x, y, i & 1) for i, (rd, rs, x, y) in enumerate(vals)]
+        fails += await _run_v2_cases(chip, op, cases)
+    assert not fails, f"(op, case(rd,rs,x,y,preflag), got[flag,Rd,Rs], expected): {fails}"
+
+
+@cocotb.test()
+async def test_v2_sub_values_and_borrow(dut):
+    """isa.md row 25: 'SUB Rd <= (Rd - Rs) mod 256, flag = borrow (1 iff Rs >
+    Rd, unsigned -- so SUB/BEQ is "branch if less than")'. Flag preset to
+    the opposite of the expected borrow. Edges: equal operands (0, no
+    borrow), 0 - 1 (0xFF, borrow), 0 - 0xFF, 0xFF - 0, the signed boundary
+    0x7F/0x80 both ways (unsigned: 0x7F - 0x80 borrows), Rd == Rs (0, no
+    borrow)."""
+    chip = await new_chip(dut)
+    vals = [(0, 1, 0x00, 0x00), (0, 1, 0x00, 0x01), (1, 0, 0x01, 0x00), (2, 3, 0x00, 0xFF),
+            (3, 2, 0xFF, 0x00), (0, 2, 0xFF, 0xFF), (1, 3, 0x7F, 0x80), (2, 1, 0x80, 0x7F),
+            (3, 0, 0x80, 0x80), (0, 3, 0x80, 0x81), (1, 2, 0x5A, 0x5B), (2, 0, 0xA5, 0x5A),
+            (3, 3, 0x80, None), (1, 1, 0x00, None), (0, 0, 0xFF, None)]
+    cases = [(rd, rs, x, y, _flag_opposite("sub", x, y, rd, rs)) for (rd, rs, x, y) in vals]
+    fails = await _run_v2_cases(chip, "sub", cases)
+    assert not fails, f"SUB (op, case, got[flag,Rd,Rs], expected): {fails}"
+
+
+@cocotb.test()
+async def test_v2_mov_values(dut):
+    """isa.md row 25: 'MOV Rd <= Rs'; flag untouched ('Only SUB touches the
+    flag'); Rs only read. MOV Rd,Rd leaves Rd. Values 0x00, 0xFF, 0x80."""
+    chip = await new_chip(dut)
+    vals = [(0, 1, 0xFF, 0x00), (1, 0, 0x00, 0xFF), (2, 3, 0x11, 0x80), (3, 2, 0x80, 0x7F),
+            (0, 3, 0x5A, 0x5A), (3, 3, 0xA5, None), (2, 2, 0x00, None)]
+    cases = [(rd, rs, x, y, i & 1) for i, (rd, rs, x, y) in enumerate(vals)]
+    fails = await _run_v2_cases(chip, "mov", cases)
+    assert not fails, f"MOV (op, case, got, expected): {fails}"
+
+
+@cocotb.test()
+async def test_v2_rr_register_field_matrix(dut):
+    """isa.md Reg-reg format 'opcode(5) | Rd(2) | Rs(2) | reserved(7)' with
+    RR's function in word[2:0]; AND/OR/SUB/MOV write Rd only. All 16 (Rd,Rs)
+    pairs per function with R0..R3 = 0x11/0x22/0x44/0x88, reading all four
+    registers back: right register, right value, nothing else changed."""
+    chip = await new_chip(dut)
+    init = [0x11, 0x22, 0x44, 0x88]
+    fails = []
+    for op in ("and", "or", "sub", "mov"):
+        pairs = [(rd, rs) for rd in range(4) for rs in range(4)]
+        for base in (0, 8):
+            a = Asm()
+            exp = []
+            for (rd, rs) in pairs[base:base + 8]:
+                for r in range(4):
+                    a.ldi(r, init[r])
+                V2_EMIT[op](a, rd, rs, None)
+                for r in range(4):
+                    fw_send(a, r)
+                regs = list(init)
+                regs[rd] = ref_v2(op, init[rd], init[rs])[0]
+                exp.append(((rd, rs), regs))
+            a.halt()
+            await chip.run(a)
+            for (pair, regs) in exp:
+                got = await chip.host_read_n(4)
+                if got != regs:
+                    fails.append((op.upper(), pair, [hex(v) for v in got], [hex(v) for v in regs]))
+    assert not fails, f"(op, (Rd,Rs), R0..R3 got, expected): {fails}"
+
+
+@cocotb.test()
+async def test_v2_andi_ori_values(dut):
+    """isa.md row 26 ALUI: 'imm[8] = 0: ANDI Rd <= Rd & imm8; 1: ORI Rd <= Rd
+    | imm8. imm8 = imm[7:0]. Flag untouched.' Reg+immediate format: 'imm[8]
+    picks one of the opcode's two operations and imm[7:0] is the constant'.
+    Constants 0x00, 0xFF, 0x80, 0x01 and values chosen so AND != OR (a swapped
+    sel bit is visible). All four Rd."""
+    chip = await new_chip(dut)
+    vals = [(0, 0xA5, 0x0F), (1, 0xA5, 0xF0), (2, 0xFF, 0x00), (3, 0x00, 0xFF),
+            (0, 0x7F, 0x80), (1, 0x80, 0x80), (2, 0x3C, 0x01), (3, 0xFF, 0xFF)]
+    fails = []
+    for op in ("andi", "ori"):
+        cases = [(rd, None, x, k, i & 1) for i, (rd, x, k) in enumerate(vals)]
+        fails += await _run_v2_cases(chip, op, cases)
+    assert not fails, f"(op, case(rd,-,x,imm8,preflag), got[flag,Rd], expected): {fails}"
+
+
+@cocotb.test()
+async def test_v2_xori_addi_values_and_carry(dut):
+    """isa.md row 27 ALUI2: 'imm[8] = 0: XORI Rd <= Rd ^ imm8, flag
+    untouched; 1: ADDI Rd <= (Rd + imm8) mod 256, flag = carry out (as ADD)'
+    (ADD row: '1 iff Rd + Rs > 255'). ADDI's flag preset to the opposite of
+    the carry. Edges: sum 255 (no carry), 256 (0, carry), 0+0, 0xFF+0xFF,
+    the 0x7F/0x80 boundary, increment 0xFF+1."""
+    chip = await new_chip(dut)
+    xv = [(0, 0xA5, 0x5A), (1, 0xFF, 0xFF), (2, 0x00, 0x00), (3, 0x80, 0x01),
+          (0, 0x3C, 0xFF), (1, 0x00, 0x80)]
+    av = [(0, 0x00, 0x00), (1, 0xFF, 0x01), (2, 0x01, 0xFF), (3, 0xFF, 0xFF),
+          (0, 0x80, 0x80), (1, 0x7F, 0x80), (2, 0x7F, 0x01), (3, 0x01, 0xFE),
+          (0, 0xFE, 0x01), (1, 0x80, 0x7F), (2, 0x00, 0xFF), (3, 0xF0, 0x10)]
+    fails = await _run_v2_cases(chip, "xori", [(rd, None, x, k, i & 1) for i, (rd, x, k) in enumerate(xv)])
+    fails += await _run_v2_cases(chip, "addi", [(rd, None, x, k, 1 - ref_v2("addi", x, k)[1])
+                                                for (rd, x, k) in av])
+    assert not fails, f"(op, case(rd,-,x,imm8,preflag), got[flag,Rd], expected): {fails}"
+
+
+@cocotb.test()
+async def test_v2_cmpi_cmplti_flag(dut):
+    """isa.md row 28: 'Rd unchanged. imm[8] = 0: CMPI flag = (Rd == imm8); 1:
+    CMPLTI flag = (Rd < imm8), unsigned.' Flag preset to the opposite of the
+    expected result. Edges: equal (CMPLTI 0), 0 vs 0, 0 < 1, x < 0 never,
+    0xFF vs 0xFF, 0xFE < 0xFF, the unsigned 0x7F/0x80 boundary both ways,
+    single-bit differences for CMPI."""
+    chip = await new_chip(dut)
+    cv = [(0, 0x00, 0x00), (1, 0xFF, 0xFF), (2, 0x80, 0x00), (3, 0x01, 0x00),
+          (0, 0x5A, 0x5A), (1, 0x7F, 0xFF), (2, 0xFE, 0xFF), (3, 0x80, 0x80)]
+    lv = [(0, 0x00, 0x00), (1, 0x00, 0x01), (2, 0x7F, 0x80), (3, 0x80, 0x7F),
+          (0, 0xFF, 0xFF), (1, 0xFE, 0xFF), (2, 0xFF, 0x00), (3, 0x80, 0x80),
+          (0, 0x00, 0xFF), (1, 0x7F, 0x7F), (2, 0x01, 0x00), (3, 0x80, 0x81)]
+    fails = []
+    for op, vals in (("cmpi", cv), ("cmplti", lv)):
+        fails += await _run_v2_cases(chip, op, [(rd, None, x, k, 1 - ref_v2(op, x, k)[1])
+                                                for (rd, x, k) in vals])
+    assert not fails, f"(op, case(rd,-,x,imm8,preflag), got[flag,Rd], expected): {fails}"
+
+
+@cocotb.test()
+async def test_v2_rr_ignored_bits(dut):
+    """isa.md Reg-reg format: 'word[6:4], and word[3] for the other functions,
+    are ignored' -- AND/OR/SUB/MOV/STOREX with word[3] = 1 and word[6:4] in
+    {7, 5, 2} give exactly the word[3:0]-clean result and flag (and STOREX
+    does not jump: a JR-like misdecode of word[3] would go to page 1)."""
+    chip = await new_chip(dut)
+    fails = []
+    variants = [(1, 7), (1, 5), (0, 2), (1, 0)]
+    for op, x, y in (("and", 0xA5, 0x3C), ("or", 0xA5, 0x3C), ("sub", 0x10, 0x20),
+                     ("sub", 0x20, 0x10), ("mov", 0x00, 0xC3)):
+        fn = {"and": 0, "or": 1, "sub": 2, "mov": 3}[op]
+        cases, emits = [], []
+        for i, (page, ign) in enumerate(variants):
+            rd, rs = i % 4, (i + 1) % 4
+            pre = _flag_opposite(op, x, y, rd, rs)
+            cases.append((rd, rs, x, y, (i & 1) if pre is None else pre))
+            emits.append(lambda a, rd, rs, _y, p=page, g=ign, f=fn: a.rrf(f, rd, rs, page=p, ign=g))
+        for c, e in zip(cases, emits):
+            fails += await _run_v2_cases(chip, op, [c], emit=e)
+    # STOREX with ignored bits set: writes, does not jump, leaves Rd/Rs/flag
+    a = Asm()
+    a.ldi(0, 0x6E); a.ldi(1, 0x10); a.ldi(2, 0x00); a.ldi(3, 0x01)
+    a.cmp(2, 3)                                   # flag 0
+    a.storex(0, 1, page=1, ign=7)                 # mem[0x10] = 0x6E
+    fw_out_flag(a, 2, 0x20)                       # 0x20
+    a.ldi(0, 0x5D); a.ldi(1, 0x20)
+    a.cmp(1, 1)                                   # flag 1
+    a.storex(0, 1, page=1, ign=5)                 # mem[0x20] = 0x5D
+    fw_out_flag(a, 2, 0x30)                       # 0x31
+    a.load(3, 0x10); a.out(3)                     # 0x6E
+    a.load(3, 0x20); a.out(3)                     # 0x5D
+    a.out(0); a.out(1)                            # 0x5D (dup), 0x20
+    a.halt()
+    a.org(256 + 0x10)
+    a.ldi(0, 0xEE); a.out(0); a.halt()            # trap for a JR misdecode
+    a.org(256 + 0x20)
+    a.ldi(0, 0xEF); a.out(0); a.halt()
+    await chip.run(a)
+    hist = await chip.wait_uo(5, timeout=3000)
+    assert hist == [0x20, 0x31, 0x6E, 0x5D, 0x20], f"STOREX with ignored bits: {[hex(v) for v in hist]}"
+    assert not fails, f"(op, case, got, expected) with word[3]/word[6:4] set: {fails}"
+
+
+@cocotb.test()
+async def test_v2_storex_roundtrip_index_edges(dut):
+    """isa.md row 25: 'STOREX writes Rd to data memory at 512 + Rs (the
+    indexed counterpart of STORE, reaching the same 256 bytes LOADX reads)';
+    LOAD address = 512 + imm; Data memory: STOREX 'writes the same 256
+    bytes LOADX reads'. STOREX at indices 0, 1, 0x7F, 0x80, 0xFE, 0xFF (and
+    Rd == Rs) read back by LOADX and by LOAD with the same offset; LOAD
+    offsets 256 and 511 (fixed-address-only bytes, preset by STORE) are not
+    aliased by STOREX index 0 / 0xFF ('Rs is an 8-bit register and can
+    address exactly that range'). The very next instruction sees the write
+    (architecture.md: STOREX is STORE's 'same single-cycle write'; STORE
+    'writes cleanly within its own EXECUTE'). A second STOREX to the same
+    index wins. STOREX leaves Rd, Rs and the flag alone."""
+    chip = await new_chip(dut)
+    a = Asm()
+    a.ldi(0, 0x5C); a.store(0, 256)
+    a.ldi(0, 0x6D); a.store(0, 511)
+    a.ldi(0, 0x4B); a.store(0, 0x80 + 256)
+    cases = [(0x00, 0xA1, 1, 2), (0x01, 0xB2, 3, 0), (0x7F, 0xC3, 2, 1),
+             (0x80, 0xD4, 0, 3), (0xFE, 0xE5, 1, 0), (0xFF, 0xF6, 3, 2)]
+    for (idx, v, rd, rs) in cases:
+        a.ldi(rd, v); a.ldi(rs, idx)
+        a.storex(rd, rs)
+    a.ldi(1, 0x42); a.storex(1, 1)                       # Rd == Rs: mem[0x42] = 0x42
+    exp = []
+    for (idx, v, _rd, _rs) in cases:
+        a.ldi(1, idx); a.loadx(2, 1); fw_send(a, 2)
+        a.load(3, idx); fw_send(a, 3)
+        exp += [v, v]
+    a.load(0, 0x42); fw_send(a, 0); exp.append(0x42)
+    a.load(0, 256); fw_send(a, 0); exp.append(0x5C)
+    a.load(0, 511); fw_send(a, 0); exp.append(0x6D)
+    a.load(0, 0x180); fw_send(a, 0); exp.append(0x4B)
+    # next-instruction visibility, overwrite, register/flag preservation.
+    # (fw_send's WAITs write the flag, so each flag is reported first.)
+    a.ldi(0, 0x99); a.ldi(1, 0x30); a.ldi(3, 0x30)
+    a.cmp(1, 3)                                          # flag 1
+    a.storex(0, 1); a.loadx(2, 1)
+    fw_out_flag(a, 3, 0x70); fw_ack(a); exp.append(0x71)  # flag 1 kept
+    fw_send(a, 2); exp.append(0x99)
+    a.ldi(0, 0x9A); a.storex(0, 1); a.load(2, 0x30)
+    fw_send(a, 2); exp.append(0x9A)
+    fw_send(a, 0); fw_send(a, 1); exp += [0x9A, 0x30]
+    a.ldi(3, 0x31); a.cmp(1, 3)                          # flag 0
+    a.storex(1, 3)                                       # mem[0x31] = 0x30
+    fw_out_flag(a, 0, 0x80); fw_ack(a); exp.append(0x80)  # flag 0 kept
+    a.load(2, 0x31); fw_send(a, 2); exp.append(0x30)
+    a.halt()
+    assert len(a.words()) <= 256
+    await chip.run(a)
+    got = await chip.host_read_n(len(exp))
+    assert got == exp, f"STOREX/LOADX/LOAD got {[hex(x) for x in got]}, expected {[hex(x) for x in exp]}"
+
+
+@cocotb.test()
+async def test_v2_storex_writes_code_then_jr_runs_it(dut):
+    """isa.md: words 256-511 are 'the data region's bytes, and the CPU
+    fetches and runs them like any other code'; 'word w is fetched from
+    bytes 2w/2w+1'; STOREX writes 512 + Rs; JR 'jumps to word word[3]*256 +
+    Rs (... word[3] = 1 reaches words 256-511)'. Firmware STOREXes
+    LDI R3,0x5A / OUT R3 / HALT over words 320-322 (data offsets 128-133,
+    preloaded as LDI R3,0xEE / OUT R3 / HALT) and JRs to page 1 + 64."""
+    chip = await new_chip(dut)
+    new = Asm(); new.ldi(3, 0x5A); new.out(3); new.halt()
+    old = Asm(); old.ldi(3, 0xEE); old.out(3); old.halt()
+    a = Asm()
+    for i, byte in enumerate(new.image()):
+        a.ldi(0, byte)
+        a.ldi(1, 2 * (320 - 256) + i)
+        a.storex(0, 1)
+    a.ldi(2, 64)
+    a.jr(2, page=1)
+    a.ldi(0, 0xE0); a.out(0); a.halt()       # fall-through trap
+    a.org(64)
+    a.ldi(0, 0xE1); a.out(0); a.halt()       # page-0 trap (word[3] ignored)
+    a.org(320)
+    for w in old.words():
+        a.raw(w)
+    await chip.run(a)
+    assert await chip.wait_uo(1, timeout=2000) == [0x5A]
+
+
+def _jr_prog(steps, pre_flag, jr_kw=None):
+    """JR chain. steps: (target_word, tag). Each step does LDI R1,<low 8
+    bits>; JR R1,page; the pad at the target OUTs its tag and jumps to the
+    next step. Pads at 255/256/383/384/511 are single JMPs to bodies (no room
+    for three words). Word 0 is reached only as the last step: it checks R3
+    bit 0 (reset 0, set to 1 just before) to tell a JR from the start.
+    One step (to word 200) is executed from page-1 code (word 420), so the
+    page comes from word[3], not from the PC. R2 holds 0x6B throughout and
+    the flag is preset to pre_flag; both are reported after the chain."""
+    jr_kw = jr_kw or (lambda k: {})
+    a = Asm()
+    a.test(3, 0)                    # 0
+    a.beq("at0")                    # 1
+    a.jmp("main")                   # 2
+    a.label("main")
+    a.ldi(2, 0x6B)
+    if pre_flag:
+        a.cmp(2, 2)
+    else:
+        a.ldi(0, 0)
+        a.cmp(0, 2)
+    pads = {}
+    for k, (tgt, tag) in enumerate(steps):
+        a.label(f"s{k}")
+        if tgt == 200:
+            a.jmp("hi_step")
+            pads["hi"] = k
+        else:
+            a.ldi(1, tgt & 0xFF)
+            a.jr(1, page=tgt >> 8, **jr_kw(k))
+            a.ldi(0, 0xE0 + (k & 0xF)); a.out(0); a.halt()   # fall-through trap
+        pads[tgt] = (k, tag)
+    a.label(f"s{len(steps)}")
+    fw_out_flag(a, 0, 0x40)
+    a.out(2)
+    a.ldi(3, 1)
+    a.ldi(1, 0)
+    a.jr(1, page=0, **jr_kw(len(steps)))
+    a.ldi(0, 0xDF); a.out(0); a.halt()
+    a.label("at0")
+    a.ldi(0, 0x37); a.out(0); a.halt()
+    assert len(a.items) < 128
+    for t in (128, 200):         # three-word pads in place
+        if t in pads:
+            k, tag = pads[t]
+            a.org(t)
+            a.ldi(0, tag); a.out(0); a.jmp(f"s{k + 1}")
+    # bodies for single-word pads, at 220.. (page 0)
+    a.org(220)
+    single = [t for t in (255, 256, 383, 384, 511) if t in pads]
+    for t in single:
+        k, tag = pads[t]
+        a.label(f"b{t}")
+        a.ldi(0, tag); a.out(0); a.jmp(f"s{k + 1}")
+    if 255 in pads:
+        a.org(255); a.jmp("b255")
+    if 256 in pads:
+        a.org(256); a.jmp("b256")
+    if 383 in pads:
+        a.org(383); a.jmp("b383")
+    if 384 in pads:
+        a.org(384); a.jmp("b384")
+    a.org(420)
+    a.label("hi_step")
+    if "hi" in pads:
+        k = pads["hi"]
+        a.ldi(1, 200)
+        a.jr(1, page=0, **jr_kw(k))
+        a.ldi(0, 0xDE); a.out(0); a.halt()
+    if 511 in pads:
+        a.org(511); a.jmp("b511")
+    return a
+
+
+JR_STEPS = [(128, 0x31), (255, 0x32), (256, 0x33), (383, 0x34), (384, 0x35),
+            (511, 0x36), (200, 0x38)]
+
+
+@cocotb.test()
+async def test_v2_jr_both_pages(dut):
+    """isa.md row 25: 'JR jumps to word word[3]*256 + Rs (jump tables,
+    computed state machines; word[3] = 1 reaches words 256-511)'. Targets
+    128, 255 (page 0, Rs = 0xFF), 256 (page 1, Rs = 0), 383/384 (page 1, Rs
+    0x7F/0x80), 511 (page 1, Rs = 0xFF), 200 (page 0, JR executed from word
+    420 in page 1) and finally word 0 (page 0, Rs = 0). 'Only SUB touches the
+    flag': the preset flag (1) survives seven JRs; R2 (never a JR operand)
+    keeps 0x6B."""
+    chip = await new_chip(dut)
+    a = _jr_prog(JR_STEPS, 1)
+    await chip.run(a)
+    exp = [t for _, t in JR_STEPS] + [0x41, 0x6B, 0x37]
+    hist = await chip.wait_uo(len(exp), timeout=6000)
+    assert hist == exp, f"JR chain {[hex(v) for v in hist]}, expected {[hex(v) for v in exp]}"
+
+
+@cocotb.test()
+async def test_v2_jr_ignored_bits_and_rd_field(dut):
+    """isa.md Reg-reg format: for JR 'word[6:4] ... are ignored' (word[3] is
+    the page). Same chain as test_v2_jr_both_pages with word[6:4] = 7, 5, 2,
+    1, ... and the Rd field varied (including Rd = R2, which must keep 0x6B).
+    ASSUMPTION: JR does not write Rd -- row 25 gives JR no register result
+    and names Rs as its only operand. Flag preset 0 here (both polarities
+    covered between the two tests)."""
+    chip = await new_chip(dut)
+    a = _jr_prog(JR_STEPS, 0, jr_kw=lambda k: {"rd": (k + 2) % 4, "ign": (7, 5, 2, 1, 3, 6, 4, 7)[k]})
+    await chip.run(a)
+    exp = [t for _, t in JR_STEPS] + [0x40, 0x6B, 0x37]
+    hist = await chip.wait_uo(len(exp), timeout=6000)
+    assert hist == exp, f"JR chain {[hex(v) for v in hist]}, expected {[hex(v) for v in exp]}"
+
+
+@cocotb.test()
+async def test_v2_jr_timing_both_pages(dut):
+    """architecture.md: 'Uniform 3 cycles/instruction for everything'. Marker
+    rise (SET, 3) + JR (3) -> marker fall at the JR target: gap 6, for a page
+    0 and a page 1 target. A non-taken JR falls into a trap."""
+    chip = await new_chip(dut)
+    fails = []
+    for page, tgt in ((0, 6), (1, 300)):
+        a = Asm()
+        a.set(0, 0, PP)          # 0
+        a.delay(10)              # 1
+        a.ldi(1, tgt & 0xFF)     # 2
+        a.set(0, 1, KEEP)        # 3
+        a.jr(1, page=page)       # 4
+        a.nop()                  # 5 (would add 3 if JR fell through)
+        if page == 0:
+            assert a.here() == 6
+        a.set(0, 0, KEEP)        # 6: the target for page 0, too late for page 1
+        if page == 0:
+            a.halt()
+        else:
+            a.ldi(0, 0xEE); a.out(0)     # page 1: JR fell through
+            a.halt()
+            a.org(300)
+            a.set(0, 0, KEEP)
+            a.halt()
+        await chip.run(a)
+        await chip.wait_drive(0, "0", 500)
+        r = await chip.wait_drive(0, "1", 500)
+        f = await chip.wait_drive(0, "0", 500)
+        await chip.clk(30)
+        if f - r != 6 or chip.uo_hist():
+            fails.append((page, tgt, f - r, chip.uo_hist()))
+    assert not fails, f"JR (page, target, gap, uo) -- spec gap 6, no trap: {fails}"
+
+
+@cocotb.test()
+async def test_v2_uniform_three_cycles(dut):
+    """architecture.md: 'Uniform 3 cycles/instruction for everything -- NOP,
+    BRANCH, LOOP, CMP, SET, register ops, all of it' (the only exceptions it
+    lists are DELAY, WAIT, STX, SRX); 'STOREX (ISA v2) is STORE with the
+    address taken from Rs, same single-cycle write'. Illegal RR functions
+    and reserved opcodes 'execute as NOP' (3 cycles). Gap between the two
+    marker SETs around one instruction = 3 + 3."""
+    chip = await new_chip(dut)
+    cases = [
+        ("AND", None, lambda a: a.and_(1, 2)),
+        ("OR", None, lambda a: a.or_(1, 2)),
+        ("SUB no borrow", None, lambda a: a.sub(1, 2)),
+        ("SUB borrow", lambda a: a.ldi(2, 1), lambda a: a.sub(1, 2)),
+        ("MOV", None, lambda a: a.mov(1, 2)),
+        ("STOREX", lambda a: a.ldi(2, 0x40), lambda a: a.storex(1, 2)),
+        ("ANDI", None, lambda a: a.andi(1, 0x0F)),
+        ("ORI", None, lambda a: a.ori(1, 0xF0)),
+        ("XORI", None, lambda a: a.xori(1, 0xFF)),
+        ("ADDI no carry", None, lambda a: a.addi(1, 0x01)),
+        ("ADDI carry", lambda a: a.ldi(1, 0xFF), lambda a: a.addi(1, 0x01)),
+        ("CMPI", None, lambda a: a.cmpi(1, 0x00)),
+        ("CMPLTI", None, lambda a: a.cmplti(1, 0x80)),
+        ("RR fn 6", None, lambda a: a.rrf(6, 1, 2)),
+        ("RR fn 7 all bits", None, lambda a: a.rrf(7, 3, 3, page=1, ign=7)),
+        ("reserved 29", None, lambda a: a.raw(enc_0op(29, 0x000))),
+        ("reserved 30", None, lambda a: a.raw(enc_0op(30, 0x7FF))),
+        ("reserved 31", None, lambda a: a.raw(enc_0op(31, 0x555))),
+    ]
+    fails = []
+    for (name, pre, mid) in cases:
+        prog = gap_prog(mid, pre=pre)
+        try:
+            g = await measure_gap(chip, prog, timeout=300)
+        except AssertionError as e:
+            fails.append((name, str(e)))
+            continue
+        if g != 6:
+            fails.append((name, g))
+    assert not fails, f"ISA v2 instructions not 3 cycles (name, gap): {fails}"
+
+
+# ---------------------------------------------------------------------------
+# 4-entry return stack (isa.md Branch format, ISA v2)
+# ---------------------------------------------------------------------------
+def _call_chain(a, depth_tags, cont_tags, inner_halt=False, page1_from=3):
+    """f1..fN: fK OUTs depth_tags[K-1] via R0, CALLs f(K+1) (except the
+    last), then OUTs cont_tags[K-1] and RETs. Subroutines from index
+    page1_from on live in the data region (words 300+), so return addresses
+    and targets are 9-bit."""
+    n = len(depth_tags)
+    for k in range(n):
+        if k == page1_from:
+            a.org(300)
+        a.label(f"f{k + 1}")
+        a.ldi(0, depth_tags[k]); a.out(0)
+        if k + 1 < n:
+            a.call(f"f{k + 2}")
+            a.ldi(0, cont_tags[k]); a.out(0)
+        a.ret()
+
+
+@cocotb.test()
+async def test_call_stack_four_deep_returns_in_order(dut):
+    """isa.md Branch format: 'CALL/RET: a 4-entry return stack ... CALL
+    pushes its own address + 1 and jumps; RET pops the top entry and jumps
+    to it. Subroutines may therefore nest four deep'; entries are 9 bits
+    ('the PC, the return stack entries and next-PC are all 9 bits'). main ->
+    f1 -> f2 -> f3 -> f4 (f3/f4 and their call sites in words 300+), four
+    pending, unwinding in order back to main; then the whole chain runs a
+    second time (the stack is usable again after draining)."""
+    chip = await new_chip(dut)
+    a = Asm()
+    a.ldi(1, 0x10)
+    a.call("f1")
+    a.out(1)
+    a.ldi(1, 0x20)
+    a.call("f1")
+    a.out(1)
+    a.halt()
+    _call_chain(a, [0x01, 0x02, 0x03, 0x04], [0x41, 0x42, 0x43])
+    await chip.run(a)
+    one = [0x01, 0x02, 0x03, 0x04, 0x43, 0x42, 0x41]
+    exp = one + [0x10] + one + [0x20]
+    hist = await chip.wait_uo(len(exp), timeout=6000)
+    assert hist == exp, f"nested CALL/RET order {[hex(v) for v in hist]}, expected {[hex(v) for v in exp]}"
+
+
+@cocotb.test()
+async def test_call_fifth_pending_drops_oldest(dut):
+    """isa.md Branch format: 'Push shifts every entry down one place. A fifth
+    pending CALL drops the oldest return address (the bottom entry)'; 'CALL
+    executes with four return addresses already pending -- the oldest is
+    dropped (the count stays 4)'; 'Pop shifts every entry up one place; the
+    bottom entry keeps its value'; an orphan RET 'still jumps to the top
+    entry's stale value ... and leaves the count at 0'.
+    main -> f1 -> f2 -> f3 -> f4 -> f5: main's return address is dropped.
+    f5..f2 return in order (0x54, 0x53, 0x52, then f1's continuation). After
+    four pops every entry holds f1's continuation address a1, so f1's own RET
+    (an orphan) goes back to a1, not to main: f1's continuation counts R1
+    0x41, 0x42, 0x43 and halts at 0x44 -- main's 0x10 must never appear.
+    (Under either reading of whether an orphan RET also shifts, the target
+    is a1: all entries are equal.)"""
+    chip = await new_chip(dut)
+    a = Asm()
+    a.ldi(1, 0x41)
+    a.ldi(2, 0x01)
+    a.ldi(3, 0x44)
+    a.call("f1")
+    a.ldi(0, 0x10); a.out(0); a.halt()       # main's return: must not run
+    a.label("f1")
+    a.ldi(0, 0x01); a.out(0)
+    a.call("f2")
+    a.label("a1")
+    a.out(1)
+    a.add(1, 2)
+    a.cmp(1, 3)
+    a.beq("stop")
+    a.ret()
+    a.label("stop")
+    a.halt()
+    for k, (tag, cont) in enumerate([(0x02, 0x52), (0x03, 0x53), (0x04, 0x54)]):
+        if k == 1:
+            a.org(300)
+        a.label(f"f{k + 2}")
+        a.ldi(0, tag); a.out(0)
+        a.call(f"f{k + 3}")
+        a.ldi(0, cont); a.out(0)
+        a.ret()
+    a.label("f5")
+    a.ldi(0, 0x05); a.out(0)
+    a.ret()
+    await chip.run(a)
+    exp = [0x01, 0x02, 0x03, 0x04, 0x05, 0x54, 0x53, 0x52, 0x41, 0x42, 0x43]
+    hist = await chip.wait_uo(len(exp), timeout=6000)
+    await chip.clk(300)
+    hist = chip.uo_hist()
+    assert hist == exp, f"fifth CALL {[hex(v) for v in hist]}, expected {[hex(v) for v in exp]}"
+
+
+@cocotb.test()
+async def test_orphan_ret_after_full_stack_reuses_bottom_entry(dut):
+    """isa.md Branch format: 'Pop shifts every entry up one place; the bottom
+    entry keeps its value'; orphan RET 'still jumps to the top entry's stale
+    value ... and leaves the count at 0'. main (return address m = word 3)
+    -> f1 -> f2 -> f3 -> f4 fills all four entries; four RETs drain them and
+    leave every entry = m. main then executes RETs with nothing pending:
+    each returns to m again. main counts R1 0x10, 0x11, 0x12 and halts."""
+    chip = await new_chip(dut)
+    a = Asm()
+    a.ldi(1, 0x10)        # 0
+    a.ldi(2, 0x01)        # 1
+    a.call("f1")          # 2 -> pushes 3
+    assert a.here() == 3
+    a.out(1)              # 3 = m
+    a.add(1, 2)
+    a.ldi(3, 0x13)
+    a.cmp(1, 3)
+    a.beq("done")
+    a.ret()               # orphan
+    a.ldi(0, 0xEE); a.out(0); a.halt()
+    a.label("done")
+    a.halt()
+    _call_chain(a, [0x01, 0x02, 0x03, 0x04], [0x41, 0x42, 0x43])
+    await chip.run(a)
+    exp = [0x01, 0x02, 0x03, 0x04, 0x43, 0x42, 0x41, 0x10, 0x11, 0x12]
+    await chip.wait_uo(len(exp), timeout=6000)
+    await chip.clk(300)
+    hist = chip.uo_hist()
+    assert hist == exp, f"orphan RET after drain {[hex(v) for v in hist]}, expected {[hex(v) for v in exp]}"
+
+
+@cocotb.test()
+async def test_orphan_ret_after_call_ret_pair_goes_to_zero(dut):
+    """isa.md Branch format: 'Pop shifts every entry up one place; the bottom
+    entry keeps its value'; 'Reset: all four entries 0'; orphan RET 'still
+    jumps to the top entry's stale value (0 if nothing was ever called)'.
+    One CALL (push 4: [4,0,0,0]) and its RET (pop: [0,0,0,0]) leave the top
+    entry 0, so a following orphan RET jumps to word 0. Word 0 sees R3 bit 0
+    set and outputs 0x22.
+    AMBIGUOUS: 'stale value (0 if nothing was ever called)' can be read as
+    'the last address popped' (here 4, which would repeat 0x11 forever); the
+    push/pop shift rules give 0, which this test encodes."""
+    chip = await new_chip(dut)
+    a = Asm()
+    a.test(3, 0)          # 0
+    a.beq("again")        # 1
+    a.ldi(3, 1)           # 2
+    a.call("sub")         # 3 -> pushes 4
+    a.ldi(0, 0x11)        # 4
+    a.out(0)              # 5
+    a.ret()               # 6: orphan
+    a.ldi(0, 0xEE); a.out(0); a.halt()
+    a.label("again")
+    a.ldi(0, 0x22); a.out(0); a.halt()
+    a.label("sub")
+    a.ldi(0, 0x01); a.out(0); a.ret()
+    await chip.run(a)
+    await chip.clk(400)
+    hist = chip.uo_hist()
+    assert hist == [0x01, 0x11, 0x22], f"orphan RET after one CALL/RET: {[hex(v) for v in hist]}"
+
+
+@cocotb.test()
+async def test_reset_clears_return_stack(dut):
+    """isa.md Branch format: 'Reset: all four entries 0, nothing pending';
+    architecture.md Reset values: 'return stack entries=0 and none pending'.
+    A first program nests four CALLs (return addresses 21, 41, 61, 81) and
+    spins in the innermost; reset; a second program whose words 8-127 all
+    jump to a 0xEE trap executes an orphan RET at word 3: it must go to word
+    0 (R3 bit 0 set -> 0x5A)."""
+    chip = await new_chip(dut)
+    p = Asm()
+    p.jmp(20)
+    for k, at in enumerate((20, 40, 60, 80)):
+        p.org(at)
+        p.call(at + 20 if k < 3 else 100)
+    p.org(100)
+    p.label("spin")
+    p.delay(200)
+    p.jmp("spin")
+    await chip.run(p)
+    await chip.clk(400)
+    await chip.reset()
+    q = Asm()
+    q.test(3, 0)          # 0
+    q.beq("ok")           # 1
+    q.ldi(3, 1)           # 2
+    q.ret()               # 3: orphan
+    q.ldi(0, 0xE0); q.out(0); q.halt()      # 4-6
+    q.halt()              # 7
+    while q.here() < 128:
+        q.jmp("bad")
+    q.label("bad")
+    q.ldi(0, 0xEE); q.out(0); q.halt()
+    q.label("ok")
+    q.ldi(0, 0x5A); q.out(0); q.halt()
+    await chip.boot(q.image())
+    await chip.clk(3)
+    await chip.start()
+    hist = await chip.wait_uo(1, timeout=2000)
+    assert hist == [0x5A], f"orphan RET after reset: {[hex(v) for v in hist]} (stack not cleared)"
+
+
+@cocotb.test()
+async def test_v2_jr_inside_subroutine_then_ret(dut):
+    """isa.md row 25: JR is a jump 'to word word[3]*256 + Rs' (jump tables);
+    Branch format: only CALL pushes and RET pops.
+    ASSUMPTION: JR does not touch the return stack (the doc gives it no
+    stack effect). main CALLs a dispatcher that JRs through a computed index
+    (R1 = table base + R2) into one of four handlers in page 1; each handler
+    OUTs its tag and RETs to main."""
+    chip = await new_chip(dut)
+    a = Asm()
+    for sel in (2, 0, 3, 1):
+        a.ldi(2, sel)
+        a.call("disp")
+        a.ldi(0, 0x80 | sel); a.out(0)
+    a.halt()
+    a.label("disp")
+    a.ldi(1, 0x40)        # table at word 256 + 0x40
+    a.add(1, 2)
+    a.jr(1, page=1)
+    a.ldi(0, 0xEE); a.out(0); a.halt()
+    a.org(256 + 0x40)
+    for sel in range(4):
+        a.jmp(f"h{sel}")
+    for sel in range(4):
+        a.label(f"h{sel}")
+        a.ldi(0, 0x30 + sel); a.out(0); a.ret()
+    await chip.run(a)
+    exp = []
+    for sel in (2, 0, 3, 1):
+        exp += [0x30 + sel, 0x80 | sel]
+    hist = await chip.wait_uo(len(exp), timeout=4000)
+    assert hist == exp, f"JR dispatch {[hex(v) for v in hist]}, expected {[hex(v) for v in exp]}"
+
+
+# ---------------------------------------------------------------------------
+# Illegal / reserved encodings, flag-writer set, v1 compatibility
+# ---------------------------------------------------------------------------
+def _sentinel(o):
+    return (0xC5 ^ (o * 3)) & 0xFF
+
+
+def _nop_group_prog(encs, pre_flag):
+    regs = [0x11, 0x22, 0x33, 0x44]
+    offs = sorted(set(regs + [w & 0x1FF for w in encs]))
+    assert not {_sentinel(o) for o in offs} & set(regs)
+    a = Asm()
+    a.set(0, 0, PP)
+    for o in offs:
+        a.ldi(0, _sentinel(o)); a.store(0, o)
+    for r, v in enumerate(regs):
+        a.ldi(r, v)
+    a.cmp(0, 0) if pre_flag else a.cmp(0, 1)
+    a.set(0, 1, KEEP)
+    for w in encs:
+        a.raw(w)
+    a.set(0, 0, KEEP)
+    for r in range(4):
+        a.out(r)
+    fw_out_flag(a, 0, 0x50)
+    for o in offs:
+        a.load(0, o); a.ldi(1, _sentinel(o)); a.cmp(0, 1); a.bne("bad")
+    a.ldi(0, 0x5C); a.out(0); a.halt()
+    a.label("bad")
+    a.ldi(0, 0xEE); a.out(0); a.halt()
+    assert len(a.words()) <= 256
+    return a
+
+
+@cocotb.test()
+async def test_v2_illegal_rr_and_reserved_opcodes_are_nop(dut):
+    """isa.md Reg-reg format: RR functions '6 and 7 are illegal (execute as
+    NOP and set the illegal-opcode flag, like an unassigned opcode)'; row
+    29-31: 'Executes as NOP'; Undefined opcode behavior: 'execute as NOP'.
+    Each group runs back to back between two marker SETs: no register
+    change (R0..R3 = 0x11/0x22/0x33/0x44 read out), flag preserved (both
+    polarities), no data-memory write (sentinels at 512 + each register
+    value and 512 + each word's low 9 bits re-checked), no jump (fall-through,
+    gap = 3 + 3 per word), no OUT and no pin activity on uio[1,2,3,7] or
+    HOST_STATUS."""
+    chip = await new_chip(dut)
+    g1 = [enc_rrf(rd, rs, fn, page, ign) for fn in RR_ILLEGAL_FNS
+          for (rd, rs, page, ign) in ((0, 1, 0, 0), (3, 2, 1, 7), (1, 1, 0, 5), (2, 0, 1, 2))]
+    g2 = [enc_0op(op, low) for op in RESERVED_OPS for low in (0x7FF, 0x000, 0x555, 0x2AA)]
+    fails = []
+    for name, encs in (("RR fn 6/7", g1), ("opcodes 29-31", g2)):
+        for pre in (0, 1):
+            await chip.run(_nop_group_prog(encs, pre))
+            await chip.wait_drive(0, "0", 2000)
+            r = await chip.wait_drive(0, "1", 2000)
+            f = await chip.wait_drive(0, "0", 2000)
+            hist = await chip.wait_uo(6, timeout=3000, settle=40)
+            pins = [p for p in (1, 2, 3, 7) if chip.pin_hist(p, 1) != ["Z"]]
+            st = chip.pin_hist(PIN_STATUS, 1)
+            exp = [0x11, 0x22, 0x33, 0x44, 0x50 | pre, 0x5C]
+            if f - r != 3 + 3 * len(encs) or hist != exp or pins or st != ["0"]:
+                fails.append((name, pre, f - r, 3 + 3 * len(encs),
+                              [hex(v) if isinstance(v, int) else v for v in hist], pins, st))
+    assert not fails, f"(group, preflag, gap, spec gap, uo, pins touched, STATUS): {fails}"
+
+
+@cocotb.test()
+async def test_v2_call_flag_clobber_writers_and_non_writers(dut):
+    """isa.md Branch format: 'CALL also silently clobbers the shared flag if
+    the subroutine uses a flag-writer internally (CMP/CMPI/TEST-bit/WAIT/
+    ADD/ADDI/SUB/SRX ...)'; 'LOOP/SHIFT/XOR/AND/OR/MOV/ANDI/ORI/XORI are
+    locked to not touch the flag'; row 25 'Only SUB touches the flag'; row
+    28 CMPLTI writes it. A subroutine of non-writers (AND, OR, MOV, ANDI,
+    ORI, XORI, STOREX, JR) returns the caller's flag in both polarities;
+    subroutines ending in SUB/ADDI/CMPI/CMPLTI return their own result."""
+    chip = await new_chip(dut)
+    a = Asm()
+    a.ldi(0, 0x80)
+    a.test(0, 7); a.call("quiet"); fw_out_flag(a, 3, 0x10)        # 0x11
+    a.test(0, 0); a.call("quiet"); fw_out_flag(a, 3, 0x20)        # 0x20
+    a.test(0, 7); a.call("w_sub0"); fw_out_flag(a, 3, 0x30)       # 0x30
+    a.test(0, 0); a.call("w_sub1"); fw_out_flag(a, 3, 0x40)       # 0x41
+    a.test(0, 7); a.call("w_addi0"); fw_out_flag(a, 3, 0x50)      # 0x50
+    a.test(0, 0); a.call("w_addi1"); fw_out_flag(a, 3, 0x60)      # 0x61
+    a.test(0, 7); a.call("w_cmpi0"); fw_out_flag(a, 3, 0x70)      # 0x70
+    a.test(0, 0); a.call("w_cmplti1"); fw_out_flag(a, 3, 0x80)    # 0x81
+    a.halt()
+    a.label("quiet")
+    a.ldi(1, 0x00); a.ldi(2, 0xFF)
+    a.and_(1, 2); a.or_(1, 2); a.mov(2, 1)
+    a.andi(1, 0x00); a.ori(1, 0x00); a.xori(1, 0x00)
+    a.storex(2, 1)
+    a.ldi_addr(1, "quiet_ret")
+    a.jr(1, page=0)
+    a.halt()
+    a.label("quiet_ret")
+    a.ret()
+    a.label("w_sub0"); a.ldi(1, 5); a.ldi(2, 5); a.sub(1, 2); a.ret()       # borrow 0
+    a.label("w_sub1"); a.ldi(1, 4); a.ldi(2, 5); a.sub(1, 2); a.ret()       # borrow 1
+    a.label("w_addi0"); a.ldi(1, 0xFE); a.addi(1, 0x01); a.ret()            # carry 0
+    a.label("w_addi1"); a.ldi(1, 0xFF); a.addi(1, 0x01); a.ret()            # carry 1
+    a.label("w_cmpi0"); a.ldi(1, 0x80); a.cmpi(1, 0x00); a.ret()            # 0
+    a.label("w_cmplti1"); a.ldi(1, 0x7F); a.cmplti(1, 0x80); a.ret()        # 1
+    assert a.labels["quiet_ret"] < 256
+    await chip.run(a)
+    exp = [0x11, 0x20, 0x30, 0x41, 0x50, 0x61, 0x70, 0x81]
+    hist = await chip.wait_uo(len(exp), timeout=4000)
+    assert hist == exp, f"flag after CALL {[hex(v) for v in hist]}, expected {[hex(v) for v in exp]}"
+
+
+@cocotb.test()
+async def test_v2_ops_after_load_writeback(dut):
+    """architecture.md: LOAD/LOADX writeback lands at the end of the next
+    instruction's FETCH_LO, 'always before that instruction's own EXECUTE
+    ... Hazard-free by construction'. v2 ops consume a just-loaded register
+    in the very next instruction (ANDI, SUB with flag, CMPI, STOREX as data,
+    JR as target); a MOV into the just-loaded register writes later and wins
+    (as the existing LDI case)."""
+    chip = await new_chip(dut)
+    a = Asm()
+    a.ldi(0, 0x5A); a.store(0, 10)
+    a.ldi_addr(0, "tgt"); a.store(0, 11)
+    a.ldi(3, 0x77)
+    a.ldi(1, 0x00); a.load(1, 10); a.andi(1, 0x0F); fw_send(a, 1)     # 0x0A
+    a.ldi(2, 0x0F); a.load(2, 10); a.mov(2, 3); fw_send(a, 2)         # 0x77
+    a.ldi(0, 0xFF); a.load(0, 10); a.sub(0, 3)                        # 0x5A-0x77
+    fw_out_flag(a, 1, 0x20); fw_ack(a)                                # borrow: 0x21
+    fw_send(a, 0)                                                     # 0xE3
+    a.ldi(1, 10); a.ldi(0, 0); a.loadx(0, 1); a.cmpi(0, 0x5A)
+    fw_out_flag(a, 2, 0x30); fw_ack(a)                                # 0x31
+    a.ldi(3, 20); a.ldi(1, 0); a.load(1, 10); a.storex(1, 3)
+    a.load(2, 20); fw_send(a, 2)                                      # 0x5A
+    a.ldi(1, 0); a.load(1, 11); a.jr(1, page=0)
+    a.ldi(0, 0xEE); a.out(0); a.halt()
+    a.label("tgt")
+    a.ldi(0, 0x6C); a.out(0); a.halt()
+    assert a.labels["tgt"] < 256
+    await chip.run(a)
+    got = await chip.host_read_n(6)
+    assert got == [0x0A, 0x77, 0x21, 0xE3, 0x31, 0x5A], f"{[hex(x) for x in got]}"
+    await chip.clk(100)
+    assert chip.uo() == 0x6C, f"JR through a just-loaded register: uo_out {chip.s_uo}"
+
+
+@cocotb.test()
+async def test_v2_ring_buffer_index_wraps(dut):
+    """isa.md Data memory: STOREX 'by register index: tables built at run
+    time, FIFOs and ring buffers'; ADDI 'mod 256, flag = carry out'. A
+    writer index starting at 0xFE advanced by ADDI 1 wraps 0xFF -> 0x00
+    with carry exactly there; four STOREXes land at 0xFE, 0xFF, 0x00, 0x01
+    and LOADX reads them back with an independently advanced read index."""
+    chip = await new_chip(dut)
+    a = Asm()
+    a.ldi(1, 0xFE)                     # write index
+    exp = []
+    for i, v in enumerate((0xA0, 0xA1, 0xA2, 0xA3)):
+        a.ldi(0, v)
+        a.storex(0, 1)
+        a.addi(1, 0x01)
+        fw_out_flag(a, 3, 0x10 * (i + 1)); fw_ack(a)
+        exp.append(0x10 * (i + 1) | (1 if i == 1 else 0))
+    fw_send(a, 1); exp.append(0x02)
+    a.ldi(2, 0xFE)                     # read index
+    a.ldi(3, 0x04)
+    a.label("rd")
+    a.loadx(0, 2)
+    fw_send(a, 0)
+    a.addi(2, 0x01)
+    a.loop(3, "rd")
+    exp += [0xA0, 0xA1, 0xA2, 0xA3]
+    a.halt()
+    await chip.run(a)
+    got = await chip.host_read_n(len(exp))
+    assert got == exp, f"ring buffer {[hex(x) for x in got]}, expected {[hex(x) for x in exp]}"
+
+
+@cocotb.test()
+async def test_v1_reg_reg_ops_ignore_function_bits(dut):
+    """isa.md ISA v2: 'nothing existing changed encoding or meaning'; Reg-reg
+    format: for CMP/LOADX/XOR/ADD 'The low 7 bits are reserved and ignored on
+    decode: any value executes exactly like 0' -- the function field
+    word[2:0] and the page bit word[3] belong to RR (25) only. CMP with
+    low bits 0x0D (JR-shaped, page 1) compares and does not jump; LOADX with
+    0x04 (STOREX-shaped) reads and does not write; XOR with 0x03 (MOV-shaped)
+    XORs; ADD with 0x02 (SUB-shaped) adds with carry; LDI with imm[8] = 1
+    still loads (not ORI)."""
+    chip = await new_chip(dut)
+    a = Asm()
+    a.ldi(0, 0x33); a.store(0, 0x21)               # mem[0x21] = 0x33
+    a.ldi(0, 0x21); a.ldi(1, 0x21)
+    a.cmp(0, 1, 0x0D)                              # equal -> flag 1, no jump to 256+0x21
+    fw_out_flag(a, 2, 0x10); fw_ack(a)             # 0x11
+    a.ldi(2, 0x99)
+    a.loadx(2, 1, 0x04)                            # R2 = mem[0x21] = 0x33
+    fw_send(a, 2)                                  # 0x33
+    a.load(3, 0x21); fw_send(a, 3)                 # still 0x33 (0x99 not written)
+    a.ldi(0, 0xF0); a.ldi(1, 0x3C)
+    a.xor(0, 1, 0x03); fw_send(a, 0)               # 0xCC (MOV would give 0x3C)
+    a.ldi(0, 0xF0)
+    a.add(0, 1, 0x02)                              # 0x12C -> 0x2C carry (SUB: 0xB4 no borrow)
+    fw_out_flag(a, 2, 0x20); fw_ack(a)             # 0x21
+    fw_send(a, 0)                                  # 0x2C
+    a.ldi(3, 0x05, imm8=1); fw_send(a, 3)          # 0x05
+    a.halt()
+    a.org(256 + 0x21)
+    a.ldi(0, 0xEE); a.out(0); a.halt()
+    await chip.run(a)
+    got = await chip.host_read_n(7)
+    assert got == [0x11, 0x33, 0x33, 0xCC, 0x21, 0x2C, 0x05], f"{[hex(x) for x in got]}"

@@ -82,7 +82,29 @@
 `define OP_SRX    5'd23   // Rd <= received byte, flag 0; end/timeout: flag 1
 `define OP_SRD    5'd24   // Rd <= engine status / CRC byte k
 
-// 5'd25-5'd31: reserved/unimplemented. Decode as OP_NOP (see
+// ISA v2 (docs/isa.md, 2026-12). RR is reg-reg format with a function
+// field in word[2:0]; ALUI/ALUI2/CMPI are reg+imm with imm[8] selecting
+// one of two operations on Rd and imm[7:0].
+`define OP_RR     5'd25   // fn: AND OR SUB MOV STOREX JR (6, 7 illegal)
+`define OP_ALUI   5'd26   // imm[8]=0: Rd &= imm8; 1: Rd |= imm8
+`define OP_ALUI2  5'd27   // imm[8]=0: Rd ^= imm8; 1: Rd += imm8, flag = carry
+`define OP_CMPI   5'd28   // imm[8]=0: flag = (Rd == imm8); 1: flag = (Rd < imm8)
+
+`define RR_FN_HI   2
+`define RR_FN_LO   0
+`define RR_AND     3'd0   // Rd <= Rd & Rs; flag untouched
+`define RR_OR      3'd1   // Rd <= Rd | Rs; flag untouched
+`define RR_SUB     3'd2   // Rd <= Rd - Rs (mod 256); flag <= borrow (Rs > Rd)
+`define RR_MOV     3'd3   // Rd <= Rs; flag untouched
+`define RR_STOREX  3'd4   // data[Rs] <= Rd (address 512 + Rs)
+`define RR_JR      3'd5   // PC <= {word[JR_PAGE_BIT], Rs}
+`define JR_PAGE_BIT 3
+`define ALUI_SEL_BIT 8
+
+// Return stack depth (CALL pushes, RET pops; docs/isa.md Branch format).
+`define RET_DEPTH  4
+
+// 5'd29-5'd31: reserved/unimplemented. Decode as OP_NOP (see
 // "Undefined opcode behavior" below) -- never add a case for these,
 // let them fall through to the illegal-opcode default.
 
@@ -256,8 +278,8 @@
 `define BITSEL_BIT7  1'b1
 
 // ---------------------------------------------------------------------
-// Undefined opcode behavior (docs/isa.md): any of the 7 unassigned
-// 5-bit values (25-31) decodes as OP_NOP and sets the sticky
+// Undefined opcode behavior (docs/isa.md): any of the 3 unassigned
+// 5-bit values (29-31), and RR function codes 6 and 7, decodes as OP_NOP and sets the sticky
 // illegal-opcode flag (formal/debug-visibility only, not
 // firmware-readable). core.v's opcode case statement should have an
 // explicit `default` arm that does exactly this -- not rely on

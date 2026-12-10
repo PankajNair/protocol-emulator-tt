@@ -69,8 +69,8 @@ _MASK0 = ("constant 1 by construction: crc_mask = 0xFFFF >> (15 - width-1) keeps
           "width 1-16; the 1->0 is only Verilator's 2-state power-up")
 _ENA = "the TinyTapeout harness holds ena high whenever the design is powered; unused by the design"
 WAIVED: dict[tuple[str, str, int, str], str] = {
-    ("cpu/core.v", "line", 346, "case"): _UNREACH_CASE,
-    ("cpu/core.v", "line", 481, "case"): _UNREACH_CASE,
+    ("cpu/core.v", "line", 386, "case"): _UNREACH_CASE,
+    ("cpu/core.v", "line", 538, "case"): _UNREACH_CASE,
     ("io/ser_engine.v", "line", 398, "case"): _UNREACH_SER,
     ("io/ser_engine.v", "toggle", 130, "crc_mask[0]:1->0"): _MASK0,
     **{(f, "toggle", n, f"start_fall:{e}"): _START_FALL
@@ -81,7 +81,7 @@ WAIVED: dict[tuple[str, str, int, str], str] = {
     ("io/pin_ctrl.v", "toggle", 64, "uio_oe[5]:1->0"): _OE5,
     ("top.v", "toggle", 19, "uio_oe[5]:1->0"): _OE5,
     **{(f, "toggle", n, f"_unused:{e}"): _UNUSED
-       for f, n in (("cpu/core.v", 491), ("top.v", 136)) for e in ("0->1", "1->0")},
+       for f, n in (("cpu/core.v", 548), ("top.v", 136)) for e in ("0->1", "1->0")},
     ("top.v", "toggle", 20, "ena:1->0"): _ENA,
 }
 

@@ -17,7 +17,7 @@
 ; the bus; a bad one is not. Frames arriving while the host reads are
 ; missed (no buffer).
 ;
-; No indexed STORE, so received bytes go through a shift FIFO: each
+; Written before ISA v2's STOREX, so received bytes go through a shift FIFO: each
 ; completed byte (ID hi, ID lo, DLC, data) moves slots 1-10 down one and
 ; lands in slot 10; the frame is then the last 3 + DLC slots, read back
 ; with LOADX.

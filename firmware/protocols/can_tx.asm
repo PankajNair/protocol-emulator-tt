@@ -18,7 +18,7 @@
 ;   2 = lost arbitration         3 = bit error (read back != sent)
 ; On anything but 0 it releases TX (recessive) at once.
 ;
-; Frame, as a table of fields walked with LOADX (there is no indexed
+; Frame, as a table of fields walked with LOADX (written before ISA v2's indexed
 ; STORE, so the table is preloaded from the boot image's data region and
 ; the host's bytes go to fixed slots). Each field's value is MSB-aligned:
 ;   0 SOF(1)  1 ID[10:8](3)  2 ID[7:0](8)  3 RTR(1)  4 IDE,r0(2)  5 DLC(4)

@@ -23,7 +23,7 @@ Termination BY CONSTRUCTION (same guarantee as random_gen.py):
     with C in 1..8 immediately before its body. Every word inside a
     depth-d body is generated with forbid-set {perm[0..d-1]} (all
     counters live there), enforced on every GPR-writing opcode
-    (LDI/SHIFT/LOAD/LOADX/IN/INB/XOR/ADD) by `_leaf_word`, which draws from
+    (LDI/SHIFT/LOAD/LOADX/IN/INB/XOR/ADD and v2's RR/ALUI/ALUI2) by `_leaf_word`, which draws from
     random_gen._gen_leaf_word and rejects words whose destination is in
     the forbid set (deterministic, bounded retries, NOP fallback). At
     depth 3 only perm[3] is writable -- body writes all funnel into
@@ -63,7 +63,10 @@ CYCLE_BUDGET = 15000
 SUB_BUDGET = 90           # worst-case cycles of one subroutine call incl. CALL/RET
 MAX_DEPTH = 3
 _WRITERS = (asm.OP_LDI, asm.OP_SHIFT, asm.OP_LOAD, asm.OP_LOADX, asm.OP_IN, asm.OP_INB,
-            asm.OP_XOR, asm.OP_ADD)
+            asm.OP_XOR, asm.OP_ADD,
+            # ISA v2: RR (AND/OR/SUB/MOV write Rd; STOREX does not, but
+            # rejecting it too is merely conservative), ANDI/ORI, XORI/ADDI
+            asm.OP_RR, asm.OP_ALUI, asm.OP_ALUI2)
 _TIMEOUT_SHIFT = 5
 
 

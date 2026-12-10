@@ -2,9 +2,12 @@
 // Formal properties targeting src/cpu/core.v's illegal-opcode detection
 // -- the "illegal-opcode detection" candidate in formal/README.md.
 //
-// Spec: docs/isa.md "Undefined opcode behavior" + opcode table row
-// `25-31` (reserved encodings execute as NOP and set a sticky flag,
-// cleared only by reset; "Reset value: all registers 0"), and
+// Spec: docs/isa.md "Undefined opcode behavior" + opcode table rows
+// `25` and `29-31` (ISA v2): the illegal set is opcodes 29-31 plus RR
+// (25) function codes 6 and 7 (function = word[2:0], Reg-reg format).
+// They execute as NOP and set a sticky flag, cleared only by reset
+// ("Reset value: all registers 0"); every other encoding -- the v2
+// opcodes 25 (fn 0-5), 26, 27, 28 included -- leaves the flag alone. And
 // docs/architecture.md "FETCH_LO / FETCH_HI / EXECUTE" (FETCH_HI issues
 // the high-byte read at PC*2+1, the SRAM has 1-cycle read latency, so
 // EXECUTE's first cycle sees the high byte -- opcode = word[15:11] =
@@ -28,8 +31,10 @@
 //     solver can present any of the 32 opcodes -- nothing assumed away.
 //   - `mem_addr[9:1]` (port) during FETCH_HI: the instruction's address,
 //     used to check the next fetch goes to address+1 at port level.
+//   - `mem_rdata[2:0]` (port) during FETCH_HI: the low byte's RR function
+//     field (word[2:0]).
 // Everything else read from DEBUG_PORTS (illegal_op_flag, flag, pc,
-// return_valid, retaddr, call_ret_misuse_flag, halted, rf_we) is only
+// return_valid, retaddr, ret_depth, call_ret_misuse_flag, halted, rf_we) is only
 // ever the OBJECT of an assertion, never part of an antecedent that
 // decides whether an assertion fires -- so a DUT bug in any of them
 // cannot also silently disarm the check on it.
@@ -57,6 +62,7 @@ module core_illegal_opcode_props (
     input wire [8:0]  pc,                    // DEBUG_PORTS
     input wire        return_valid,          // DEBUG_PORTS
     input wire [8:0]  retaddr,               // DEBUG_PORTS
+    input wire [2:0]  ret_depth,             // DEBUG_PORTS
     input wire        rf_we                  // DEBUG_PORTS
 );
 
@@ -81,6 +87,11 @@ module core_illegal_opcode_props (
   reg [1:0] p_state;
   reg       p_rexec;      // previous cycle was a reserved-opcode commit
   reg [8:0] g_fetch_pc;   // mem_addr[9:1] seen during the last FETCH_HI
+  reg [2:0] g_fn;         // mem_rdata[2:0] (RR function) during FETCH_HI
+  reg       p_v2ok;       // previous cycle was a legal ISA v2 (25-28) commit
+  reg [4:0] p_op;
+  reg [2:0] p_fn;
+  reg [2:0] p_rd;
   reg [8:0] p_fetch_pc;
   reg       p_ill, p_flag, p_rv, p_crm;
   reg [8:0] p_pc, p_retaddr;
@@ -89,9 +100,12 @@ module core_illegal_opcode_props (
   // First EXECUTE cycle of an instruction: high byte is on mem_rdata.
   wire       entering = p_valid && (p_state == S_FETCH_HI) && (state == S_EXECUTE);
   wire [4:0] g_op     = mem_rdata[7:3];
-  // 25-31: XOR (19) and ADD (20) assigned 2026-10-23, the serial
-  // engine's SCFG/STX/SRX/SRD (21-24) 2026-11-04 (parent edits)
-  wire       r_exec   = rst_n && entering && (g_op >= 5'd25);
+  // XOR (19) and ADD (20) assigned 2026-10-23, the serial engine's
+  // SCFG/STX/SRX/SRD (21-24) 2026-11-04 (parent edits), ISA v2's
+  // RR/ALUI/ALUI2/CMPI (25-28) 2026-12; RR functions 6/7 stay illegal.
+  wire       rr_bad   = (g_op == 5'd25) && (g_fn[2:1] == 2'b11);
+  wire       r_exec   = rst_n && entering && ((g_op >= 5'd29) || rr_bad);
+  wire       v2_ok    = rst_n && entering && (g_op >= 5'd25) && (g_op <= 5'd28) && !rr_bad;
 
   always @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
@@ -99,6 +113,11 @@ module core_illegal_opcode_props (
       p_state    <= 2'd0;
       p_rexec    <= 1'b0;
       g_fetch_pc <= 9'd0;
+      g_fn       <= 3'd0;
+      p_v2ok     <= 1'b0;
+      p_op       <= 5'd0;
+      p_fn       <= 3'd0;
+      p_rd       <= 3'd0;
       p_fetch_pc <= 9'd0;
       p_ill      <= 1'b0;
       p_flag     <= 1'b0;
@@ -111,7 +130,14 @@ module core_illegal_opcode_props (
       p_valid    <= 1'b1;
       p_state    <= state;
       p_rexec    <= r_exec;
-      if (state == S_FETCH_HI) g_fetch_pc <= mem_addr[9:1];
+      if (state == S_FETCH_HI) begin
+        g_fetch_pc <= mem_addr[9:1];
+        g_fn       <= mem_rdata[2:0];
+      end
+      p_v2ok     <= v2_ok;
+      p_op       <= g_op;
+      p_fn       <= g_fn;
+      p_rd       <= ret_depth;
       p_fetch_pc <= g_fetch_pc;
       p_ill      <= illegal_op_flag;
       p_flag     <= flag;
@@ -138,14 +164,32 @@ module core_illegal_opcode_props (
   end
 
   // ======================================================================
+  // Property 1b -- the ISA v2 encodings that became legal (RR fn 0-5,
+  // ALUI, ALUI2, CMPI) leave the flag as it was. Implied by soundness for
+  // a clear flag; stated directly, with a cover per opcode / RR boundary.
+  // ======================================================================
+  always @(posedge clk) begin
+    if (chk && p_v2ok) begin
+      cover (p_op == 5'd25 && p_fn == 3'd0 && !p_ill);
+      cover (p_op == 5'd25 && p_fn == 3'd5 && !p_ill);   // JR, last legal fn
+      cover (p_op == 5'd26 && !p_ill);
+      cover (p_op == 5'd27 && !p_ill);
+      cover (p_op == 5'd28 && !p_ill);                   // highest legal opcode
+      assert (illegal_op_flag == p_ill);
+    end
+  end
+
+  // ======================================================================
   // Property 2 -- completeness: a reserved-opcode commit sets the flag,
-  // visible the next cycle. Boundary covers: 25 (lowest reserved,
-  // mutate.py #8's edge) and 31 (highest).
+  // visible the next cycle. Boundary covers: 29 (lowest reserved
+  // opcode), 31 (highest), and RR function codes 6 and 7.
   // ======================================================================
   always @(posedge clk) begin
     if (r_exec) begin
-      cover (g_op == 5'd25);
+      cover (g_op == 5'd29);
       cover (g_op == 5'd31);
+      cover (g_op == 5'd25 && g_fn == 3'd6);
+      cover (g_op == 5'd25 && g_fn == 3'd7);
     end
     if (chk && p_rexec) begin
       cover (1'b1);
@@ -173,8 +217,10 @@ module core_illegal_opcode_props (
   // memory write, no pin request, no regfile write. (4b) on the next
   // cycle: straight back to FETCH_LO (one EXECUTE cycle), not halted,
   // PC+1 (both the pc register and the port-level fetch address), and
-  // flag / return_valid / retaddr / call_ret_misuse_flag / uo_out
-  // unchanged, no deferred regfile writeback.
+  // flag / return_valid / retaddr / return-stack count /
+  // call_ret_misuse_flag / uo_out unchanged, no deferred regfile writeback.
+  // For RR fn 6/7 this also rules out a STOREX-style memory write or a
+  // JR-style jump leaking into the illegal functions.
   // ======================================================================
   always @(posedge clk) begin
     if (r_exec) begin
@@ -187,6 +233,8 @@ module core_illegal_opcode_props (
     if (chk && p_rexec) begin
       cover (p_flag);
       cover (p_rv);
+      cover (p_op == 5'd25 && p_fn == 3'd6);
+      cover (p_op == 5'd25 && p_fn == 3'd7 && p_rv);
       assert (state == S_FETCH_LO);
       assert (!halted);
       assert (pc == p_pc + 9'd1);
@@ -194,6 +242,7 @@ module core_illegal_opcode_props (
       assert (flag == p_flag);
       assert (return_valid == p_rv);
       assert (retaddr == p_retaddr);
+      assert (ret_depth == p_rd);
       assert (call_ret_misuse_flag == p_crm);
       assert (uo_out == p_uo);
       assert (!rf_we);
@@ -219,5 +268,6 @@ bind protocol_cpu_core core_illegal_opcode_props u_core_illegal_opcode_props (
     .pc                  (pc),
     .return_valid        (return_valid),
     .retaddr             (retaddr),
+    .ret_depth           (ret_depth),
     .rf_we               (rf_we)
 );

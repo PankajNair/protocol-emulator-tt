@@ -214,7 +214,7 @@ async def run_one_seed(dut, seed, max_cycles, max_delay_mantissa, max_wait_manti
             "last_commits": list(trace),
             "golden_state_after": {
                 "pc": golden.pc, "regs": list(golden.regs), "flag": int(golden.flag),
-                "retaddr": golden.retaddr, "return_valid": int(golden.return_valid),
+                "ret_stack": list(golden.ret_stack), "ret_depth": golden.ret_depth,
                 "halted": int(golden.halted), "pin_mode": list(golden.pin_mode),
                 "pin_drv": list(golden.pin_drv), "uo_out": golden.uo_out,
             },
@@ -309,6 +309,9 @@ async def run_one_seed(dut, seed, max_cycles, max_delay_mantissa, max_wait_manti
         check("flag", int(core.flag.value), int(golden.flag))
         check("retaddr", int(core.retaddr.value), golden.retaddr)
         check("return_valid", int(core.return_valid.value), int(golden.return_valid))
+        check("ret_depth", int(core.ret_depth.value), golden.ret_depth)
+        for i, name in ((1, "ret_stk1"), (2, "ret_stk2"), (3, "ret_stk3")):
+            check(name, int(getattr(core, name).value), golden.ret_stack[i])
         check("illegal_op_flag", int(core.illegal_op_flag.value), int(golden.illegal_op_flag))
         check("call_ret_misuse_flag", int(core.call_ret_misuse_flag.value), int(golden.call_ret_misuse_flag))
         check("halted", int(core.halted.value), int(golden.halted))

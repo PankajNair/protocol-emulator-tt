@@ -34,7 +34,10 @@ OPCODE_NAMES = {
     asm.OP_OUTB: "OUTB", asm.OP_INB: "INB", asm.OP_LOAD: "LOAD", asm.OP_STORE: "STORE",
     asm.OP_LOOP: "LOOP", asm.OP_CMP: "CMP", asm.OP_LOADX: "LOADX",
     asm.OP_XOR: "XOR", asm.OP_ADD: "ADD",
+    asm.OP_RR: "RR", asm.OP_ALUI: "ALUI", asm.OP_ALUI2: "ALUI2", asm.OP_CMPI: "CMPI",
 }
+RR_NAMES = {asm.RR_AND: "AND", asm.RR_OR: "OR", asm.RR_SUB: "SUB", asm.RR_MOV: "MOV",
+            asm.RR_STOREX: "STOREX", asm.RR_JR: "JR"}
 PROTOCOL_PINS = (0, 1, 2, 3, 7)
 SET_MODE_NAMES = {asm.SET_MODE_LEAVE: "leave", asm.SET_MODE_PUSH_PULL: "pp",
                   asm.SET_MODE_OPEN_DRAIN: "od", asm.SET_MODE_INPUT: "in"}
@@ -53,15 +56,27 @@ def _regs_read(d: dict) -> set[int]:
         return {d["rs"]}
     if op == asm.OP_LOOP:
         return {d["loop_rd"]}
+    if op == asm.OP_RR:
+        fn = d["rr_fn"]
+        if fn in (asm.RR_MOV, asm.RR_JR):
+            return {d["rs"]}
+        return {d["rd"], d["rs"]} if fn in RR_NAMES else set()
+    if op in (asm.OP_ALUI, asm.OP_ALUI2, asm.OP_CMPI):
+        return {d["rd"]}
     return set()
+
+
+def _is_illegal(d: dict) -> bool:
+    return d["opcode"] > asm.OP_CMPI or (d["opcode"] == asm.OP_RR and d["rr_fn"] not in RR_NAMES)
 
 
 class SeqCoverage:
     def __init__(self, seed: int):
         self.seed = seed
         self.commit_count = 0
-        # 21 real opcodes + reserved 25-31 (isa.md Undefined opcode behavior);
-        # the serial-engine opcodes 21-24 are not in the random scope.
+        # every real opcode + ILLEGAL (reserved 29-31 and RR functions
+        # 6/7, isa.md Undefined opcode behavior); the serial-engine
+        # opcodes 21-24 are not in the random scope.
         self.opcode_bins = {n: 0 for n in OPCODE_NAMES.values()} | {"ILLEGAL": 0}
         # BRANCH cond x outcome -- BEQ/BNE each need both directions.
         self.branch_bins = {k: 0 for k in ("JMP", "BEQ_taken", "BEQ_not", "BNE_taken", "BNE_not", "CALL")}
@@ -87,15 +102,23 @@ class SeqCoverage:
         # mode field of its own, reads SET's sticky mode).
         self.outb_mode_bins = {m: 0 for m in ("pp", "od", "in")}
         # Data region halves: 0-255 is LOADX-reachable, 256-511 fixed-address-only.
-        self.data_region_bins = {k: 0 for k in ("LOAD.low", "LOAD.high", "STORE.low", "STORE.high", "LOADX")}
+        self.data_region_bins = {k: 0 for k in ("LOAD.low", "LOAD.high", "STORE.low", "STORE.high", "LOADX", "STOREX")}
         # Every flag writer, both polarities.
         self.flag_writer_bins = {k: 0 for k in ("CMP.eq", "CMP.ne", "TESTBIT.0", "TESTBIT.1", "WAIT.0", "WAIT.1",
-                                                "ADD.carry", "ADD.nocarry")}
+                                                "ADD.carry", "ADD.nocarry", "SUB.borrow", "SUB.noborrow",
+                                                "ADDI.carry", "ADDI.nocarry", "CMPI.eq", "CMPI.ne",
+                                                "CMPLTI.lt", "CMPLTI.ge")}
+        # ISA v2 (isa.md "ISA v2"): every RR function, JR on both pages,
+        # and every immediate operation.
+        self.rr_bins = {k: 0 for k in ("AND", "OR", "SUB", "MOV", "STOREX", "JR.p0", "JR.p1")}
+        self.alui_bins = {k: 0 for k in ("ANDI", "ORI", "XORI", "ADDI", "CMPI", "CMPLTI")}
+        # Return-stack depth after each CALL's push (isa.md: 4 entries).
+        self.call_depth_bins = {str(n): 0 for n in range(1, asm.RET_DEPTH + 1)}
         # LOOP: branch-back vs fall-through, and counter wrap (Rd=0 on
         # entry decrements to 255 and loops -- LOOP's only non-obvious case).
         self.loop_bins = {k: 0 for k in ("taken", "exit", "wrap_from_0")}
         # Sticky debug flags' set conditions (isa.md).
-        self.debug_flag_bins = {k: 0 for k in ("illegal_op", "nested_call", "orphan_ret")}
+        self.debug_flag_bins = {k: 0 for k in ("illegal_op", "stack_overflow", "orphan_ret")}
         # LOAD/LOADX immediately followed by a reader of the same Rd --
         # the documented trailing-writeback hazard case.
         self.hazard_bins = {k: 0 for k in ("load_then_read", "loadx_then_read")}
@@ -110,9 +133,9 @@ class SeqCoverage:
         d = _decode(word)
         op = d["opcode"]
         self.commit_count += 1
-        self.opcode_bins[OPCODE_NAMES.get(op, "ILLEGAL")] += 1
+        self.opcode_bins["ILLEGAL" if _is_illegal(d) else OPCODE_NAMES[op]] += 1
 
-        if op >= 25:
+        if _is_illegal(d):
             self.debug_flag_bins["illegal_op"] += 1
         elif op == asm.OP_BRANCH:
             cond = d["cond"]
@@ -120,8 +143,9 @@ class SeqCoverage:
                 self.branch_bins["JMP"] += 1
             elif cond == asm.COND_CALL:
                 self.branch_bins["CALL"] += 1
-                if pre.return_valid:
-                    self.debug_flag_bins["nested_call"] += 1
+                self.call_depth_bins[str(post.ret_depth)] += 1
+                if pre.ret_depth == asm.RET_DEPTH:
+                    self.debug_flag_bins["stack_overflow"] += 1
             else:
                 name = "BEQ" if cond == asm.COND_BEQ else "BNE"
                 taken = pre.flag if cond == asm.COND_BEQ else not pre.flag
@@ -168,6 +192,26 @@ class SeqCoverage:
             self.flag_writer_bins[f"TESTBIT.{int(post.flag)}"] += 1
         elif op == asm.OP_ADD:
             self.flag_writer_bins["ADD.carry" if post.flag else "ADD.nocarry"] += 1
+        elif op == asm.OP_RR and not _is_illegal(d):
+            fn = RR_NAMES[d["rr_fn"]]
+            if fn == "JR":
+                self.rr_bins[f"JR.p{d['jr_page']}"] += 1
+            else:
+                self.rr_bins[fn] += 1
+            if fn == "SUB":
+                self.flag_writer_bins["SUB.borrow" if post.flag else "SUB.noborrow"] += 1
+            if fn == "STOREX":
+                self.data_region_bins["STOREX"] += 1
+        elif op in (asm.OP_ALUI, asm.OP_ALUI2, asm.OP_CMPI):
+            name = {asm.OP_ALUI: ("ANDI", "ORI"), asm.OP_ALUI2: ("XORI", "ADDI"),
+                    asm.OP_CMPI: ("CMPI", "CMPLTI")}[op][d["alui_sel"]]
+            self.alui_bins[name] += 1
+            if name == "ADDI":
+                self.flag_writer_bins["ADDI.carry" if post.flag else "ADDI.nocarry"] += 1
+            elif name == "CMPI":
+                self.flag_writer_bins["CMPI.eq" if post.flag else "CMPI.ne"] += 1
+            elif name == "CMPLTI":
+                self.flag_writer_bins["CMPLTI.lt" if post.flag else "CMPLTI.ge"] += 1
         elif op == asm.OP_LOOP:
             if pre.regs[d["loop_rd"]] == 0:
                 self.loop_bins["wrap_from_0"] += 1
