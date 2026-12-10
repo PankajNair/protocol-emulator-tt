@@ -72,7 +72,7 @@ module core_boot_props (
     input wire [7:0]  uo_out,
     // k-induction auxiliary-invariant observation only (asserted on,
     // never used to predict anything):
-    input wire [1:0]  state,      // DEBUG_PORTS
+    input wire [2:0]  state,      // DEBUG_PORTS
     input wire        halted,     // DEBUG_PORTS
     input wire [9:0]  boot_addr,  // DEBUG_PORTS
     input wire        boot_full,  // DEBUG_PORTS

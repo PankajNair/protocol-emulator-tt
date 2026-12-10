@@ -69,6 +69,7 @@ module protocol_cpu_core (
     output wire        outb_en,
     output wire        outb_bit,
     input  wire        pin_read,
+    input  wire [7:0]  uio_sync,     // every synchronized uio level: a parked thread's WAIT pin
     input  wire [7:0]  ui_in_sync,
     input  wire        start_rise,
     input  wire        start_fall,   // unused here -- pin_ctrl.v's own driver-contention gate, not core.v's concern
@@ -95,30 +96,56 @@ module protocol_cpu_core (
   // -----------------------------------------------------------------
   // FSM state.
   // -----------------------------------------------------------------
-  localparam S_LOAD     = 2'd0;
-  localparam S_FETCH_LO = 2'd1;
-  localparam S_FETCH_HI = 2'd2;
-  localparam S_EXECUTE  = 2'd3;
+  localparam S_LOAD     = 3'd0;
+  localparam S_FETCH_LO = 3'd1;
+  localparam S_FETCH_HI = 3'd2;
+  localparam S_EXECUTE  = 3'd3;
+  localparam S_IDLE     = 3'd4;  // the running thread stopped, the other is parked and not yet ready
 
-  reg [1:0] state;
+  reg [2:0] state;
 
   // -----------------------------------------------------------------
   // Core registers.
   // -----------------------------------------------------------------
-  reg [8:0] pc;
-  reg [7:0] ir_lo;
-  reg [15:0] ir;
-  reg        entering_execute;  // true for exactly the first cycle of an EXECUTE occupancy
+  // Two hardware threads (docs/threads.md). Per-thread state lives in
+  // two-entry arrays indexed by thread number; `cur` is the thread whose
+  // instruction occupies FETCH_LO/FETCH_HI/EXECUTE. The plain names
+  // below (pc, ir, flag, retaddr, ...) are the current thread's view.
+  reg        cur;
+  reg [8:0]  pc_q     [0:1];
+  reg [15:0] ir_q     [0:1];
+  reg        flag_q   [0:1];
+  // Return stack, RET_DEPTH (4) entries per thread: rs0 is the top,
+  // rs1-3 below it; depth counts the pending return addresses (0-4).
+  reg [8:0]  rs0_q    [0:1];
+  reg [8:0]  rs1_q    [0:1];
+  reg [8:0]  rs2_q    [0:1];
+  reg [8:0]  rs3_q    [0:1];
+  reg [2:0]  depth_q  [0:1];
+  // Thread state: running, parked in a blocking instruction, and (while
+  // parked) the latched "condition met" plus its outcome -- met_q: WAIT
+  // pin condition met / SRX byte available; end_q: SRX end of packet.
+  reg        run_q    [0:1];
+  reg        park_q   [0:1];
+  reg        rdy_q    [0:1];
+  reg        met_q    [0:1];
+  reg        end_q    [0:1];
 
-  reg        flag;
-  // Return stack, RET_DEPTH (4) entries: retaddr is the top, ret_stk1-3
-  // below it. ret_depth counts the pending return addresses (0-4).
-  reg [8:0]  retaddr;
-  reg [8:0]  ret_stk1;
-  reg [8:0]  ret_stk2;
-  reg [8:0]  ret_stk3;
-  reg [2:0]  ret_depth;
+  reg [7:0]  ir_lo;
+  reg        entering_execute;  // true for exactly the first cycle of an EXECUTE occupancy
+  reg        resuming;          // EXECUTE is finishing cur's parked instruction (no fetch)
+
+  wire       oth          = ~cur;
+  wire [8:0] pc           = pc_q[cur];
+  wire [15:0] ir          = ir_q[cur];
+  wire       flag         = flag_q[cur];
+  wire [8:0] retaddr      = rs0_q[cur];
+  wire [8:0] ret_stk1     = rs1_q[cur];
+  wire [8:0] ret_stk2     = rs2_q[cur];
+  wire [8:0] ret_stk3     = rs3_q[cur];
+  wire [2:0] ret_depth    = depth_q[cur];
   wire       return_valid = (ret_depth != 3'd0);
+  wire       oth_ready    = run_q[oth] && (!park_q[oth] || rdy_q[oth]);
   reg        illegal_op_flag;
   reg        call_ret_misuse_flag;
   reg        halted;  // OP_HALT -- freezes the FSM, resumable only by
@@ -137,6 +164,7 @@ module protocol_cpu_core (
 
   reg        pending_lx_writeback;
   reg [1:0]  pending_lx_rd;
+  reg        pending_lx_tid;   // whose register the deferred LOAD/LOADX writes
 
   // -----------------------------------------------------------------
   // Instruction word for decode: live {mem_rdata, ir_lo} on EXECUTE's
@@ -165,14 +193,16 @@ module protocol_cpu_core (
   wire       w_jr_page    = word[`JR_PAGE_BIT];
   wire       w_alui_sel   = word[`ALUI_SEL_BIT];
 
-  wire opcode_recognized = (opcode <= 5'd28) &&
-                           !(opcode == `OP_RR && w_rr_fn[2:1] == 2'b11);
+  wire opcode_recognized = (opcode <= 5'd29) &&
+                           !(opcode == `OP_RR && w_rr_fn[2:1] == 2'b11) &&
+                           !(opcode == `OP_THREAD && w_cond == 2'b11);
+  wire is_thread = (opcode == `OP_THREAD);
   wire is_rr     = (opcode == `OP_RR);
   wire is_storex = is_rr && (w_rr_fn == `RR_STOREX);
   wire is_jr     = is_rr && (w_rr_fn == `RR_JR);
 
   // -----------------------------------------------------------------
-  // Shared DELAY/WAIT countdown counter. Declared before the regfile
+  // DELAY/WAIT/SRX countdown counters, one per thread. Declared before the regfile
   // write mux below (which reads `exec_done`) -- icarus enforces
   // declare-before-use for a wire referenced inside another wire's
   // continuous assignment within the same module, verilator doesn't;
@@ -193,15 +223,27 @@ module protocol_cpu_core (
   wire [8:0]  cnt_mantissa = (opcode == `OP_DELAY) ? w_delay_mant :
                              (opcode == `OP_SRX)   ? {2'd0, w_srx_mant} : {4'd0, w_wait_mant};
   wire [1:0]  cnt_exponent = (opcode == `OP_SRX) ? w_srx_exp : w_exponent;
-  wire        cnt_expired;
+  // One countdown per thread: a parked thread's keeps counting while the
+  // other thread runs. Each loads only on its own thread's EXECUTE entry.
+  wire        cnt_expired0, cnt_expired1;
+  wire        cnt_expired = cur ? cnt_expired1 : cnt_expired0;
 
   cycle_counter u_cycle_counter (
       .clk     (clk),
       .rst_n   (rst_n),
-      .load    (cnt_load),
+      .load    (cnt_load && !cur),
       .mantissa(cnt_mantissa),
       .exponent(cnt_exponent),
-      .expired (cnt_expired)
+      .expired (cnt_expired0)
+  );
+
+  cycle_counter u_cycle_counter1 (
+      .clk     (clk),
+      .rst_n   (rst_n),
+      .load    (cnt_load && cur),
+      .mantissa(cnt_mantissa),
+      .exponent(cnt_exponent),
+      .expired (cnt_expired1)
   );
 
   wire delay_pending = (opcode == `OP_DELAY) && !cnt_expired;
@@ -210,8 +252,21 @@ module protocol_cpu_core (
   wire stx_pending    = (opcode == `OP_STX) && ser_tx_full;
   wire srx_pending    = (opcode == `OP_SRX) && !srx_ready &&
                           !(srx_has_timeout && cnt_expired);
-  wire exec_done = !delay_pending && !wait_pending && !stx_pending && !srx_pending;
+  // Finishing a parked instruction commits its latched outcome in one
+  // cycle -- one cycle later only for an SRX that received a byte while
+  // a LOAD/LOADX writeback holds the register write port that cycle.
+  wire resume_wport = (opcode == `OP_SRX) && met_q[cur];
+  wire exec_done = resuming ? !(pending_lx_writeback && resume_wport)
+                            : (!delay_pending && !wait_pending && !stx_pending && !srx_pending);
   wire exec_commit = (state == S_EXECUTE) && exec_done;
+  // Blocked with the other thread ready: park instead of holding EXECUTE.
+  wire park_now    = (state == S_EXECUTE) && !exec_done && !resuming && oth_ready;
+
+  // Outcome a commit uses: live (as on a single-thread core), or the
+  // one latched while the instruction was parked.
+  wire wait_met_eff  = resuming ? met_q[cur] : wait_condition_met;
+  wire srx_avail_eff = resuming ? met_q[cur] : ser_rx_avail;
+  wire srx_take_eff  = resuming ? (met_q[cur] || end_q[cur]) : 1'b1;
 
   // -----------------------------------------------------------------
   // Regfile.
@@ -282,7 +337,7 @@ module protocol_cpu_core (
         reg_w_data = add_sum[7:0];
       end
       `OP_SRX: begin
-        reg_w_en   = ser_rx_avail;   // end/timeout: Rd unchanged
+        reg_w_en   = srx_avail_eff;  // end/timeout: Rd unchanged
         reg_w_data = ser_rx_byte;
       end
       `OP_SRD: begin
@@ -310,19 +365,23 @@ module protocol_cpu_core (
     endcase
   end
 
-  wire       rf_we    = (state == S_EXECUTE) ? (exec_done && reg_w_en)
-                                              : (state == S_FETCH_LO && pending_lx_writeback);
-  wire [1:0] rf_waddr = (state == S_EXECUTE) ? reg_w_sel : pending_lx_rd;
-  wire [7:0] rf_wdata = (state == S_EXECUTE) ? reg_w_data : mem_rdata;
+  // The deferred LOAD/LOADX writeback lands the cycle after its commit,
+  // whatever that cycle is (the next FETCH_LO, a resuming EXECUTE -- which
+  // then waits a cycle, see exec_done -- or IDLE); it is never a fresh
+  // EXECUTE, which is always preceded by FETCH_LO/FETCH_HI.
+  wire       rf_we    = pending_lx_writeback || ((state == S_EXECUTE) && exec_done && reg_w_en);
+  wire [1:0] rf_waddr = pending_lx_writeback ? pending_lx_rd : reg_w_sel;
+  wire [7:0] rf_wdata = pending_lx_writeback ? mem_rdata : reg_w_data;
+  wire       rf_wtid  = pending_lx_writeback ? pending_lx_tid : cur;
 
   regfile u_regfile (
       .clk    (clk),
       .rst_n  (rst_n),
-      .ra_addr(reg_a_sel),
+      .ra_addr({cur, reg_a_sel}),
       .ra_data(ra_data),
-      .rb_addr(reg_b_sel),
+      .rb_addr({cur, reg_b_sel}),
       .rb_data(rb_data),
-      .rw_addr(rf_waddr),
+      .rw_addr({rf_wtid, rf_waddr}),
       .rw_data(rf_wdata),
       .rw_en  (rf_we)
   );
@@ -411,7 +470,7 @@ module protocol_cpu_core (
   assign ser_k       = word[`SER_K_HI:`SER_K_LO];
   assign ser_wdata   = ra_data;
   assign ser_tx_we   = exec_commit && (opcode == `OP_STX);
-  assign ser_rx_take = exec_commit && (opcode == `OP_SRX);
+  assign ser_rx_take = exec_commit && (opcode == `OP_SRX) && srx_take_eff;
 
   // -----------------------------------------------------------------
   // uo_out: boot-mode address echo, or runtime OUT.
@@ -421,21 +480,62 @@ module protocol_cpu_core (
   assign uo_out = uo_out_reg;
 
   // -----------------------------------------------------------------
+  // Parked threads, evaluated every cycle in the background from their
+  // own saved instruction word (docs/threads.md rule 4): the first cycle
+  // the blocking condition holds is latched with its outcome.
+  // -----------------------------------------------------------------
+  wire [1:0] bg_done, bg_met;
+  genvar t;
+  generate
+    for (t = 0; t < 2; t = t + 1) begin : g_bg
+      wire [15:0] bw   = ir_q[t];
+      wire [4:0]  bop  = bw[`OPCODE_HI:`OPCODE_LO];
+      wire        bexp = (t == 0) ? cnt_expired0 : cnt_expired1;
+      wire        bpin = (uio_sync[bw[`PIN_INDEX_HI:`PIN_INDEX_LO]] == bw[`PIN_AUX_BIT]);
+      wire        bwto = (bw[`WAIT_MANTISSA_HI:`WAIT_MANTISSA_LO] != 5'd0) && bexp;
+      wire        bsto = (bw[`SRX_MANT_HI:`SRX_MANT_LO] != 7'd0) && bexp;
+      assign bg_done[t] = (bop == `OP_DELAY) ? bexp :
+                          (bop == `OP_WAIT)  ? (bpin || bwto) :
+                          (bop == `OP_STX)   ? !ser_tx_full :
+                          (bop == `OP_SRX)   ? (ser_rx_avail || ser_rx_end || bsto) : 1'b1;
+      assign bg_met[t]  = (bop == `OP_WAIT) ? bpin : ser_rx_avail;
+    end
+  endgenerate
+
+  // After a commit (or a park) the other thread goes next if ready,
+  // else this one if it still runs (rule 6).
+  wire thr_start = is_thread && (w_cond == `TH_START);
+  wire thr_stop  = is_thread && (w_cond == `TH_STOP);
+  wire oth_ready_next = thr_start ? 1'b1 : thr_stop ? 1'b0 : oth_ready;
+  wire oth_run_next   = thr_start ? 1'b1 : thr_stop ? 1'b0 : run_q[oth];
+  wire oth_resume     = !thr_start && park_q[oth];
+
+  // -----------------------------------------------------------------
   // Main sequential FSM.
   // -----------------------------------------------------------------
+  integer k;
   always @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
       state                 <= S_LOAD;
-      pc                    <= 9'd0;
+      cur                   <= 1'b0;
+      for (k = 0; k < 2; k = k + 1) begin
+        pc_q[k]    <= 9'd0;
+        ir_q[k]    <= 16'd0;
+        flag_q[k]  <= 1'b0;
+        rs0_q[k]   <= 9'd0;
+        rs1_q[k]   <= 9'd0;
+        rs2_q[k]   <= 9'd0;
+        rs3_q[k]   <= 9'd0;
+        depth_q[k] <= 3'd0;
+        run_q[k]   <= 1'b0;
+        park_q[k]  <= 1'b0;
+        rdy_q[k]   <= 1'b0;
+        met_q[k]   <= 1'b0;
+        end_q[k]   <= 1'b0;
+      end
       ir_lo                 <= 8'd0;
-      ir                    <= 16'd0;
       entering_execute      <= 1'b0;
-      flag                  <= 1'b0;
-      retaddr               <= 9'd0;
-      ret_stk1              <= 9'd0;
-      ret_stk2              <= 9'd0;
-      ret_stk3              <= 9'd0;
-      ret_depth             <= 3'd0;
+      resuming              <= 1'b0;
       illegal_op_flag       <= 1'b0;
       call_ret_misuse_flag  <= 1'b0;
       boot_addr             <= 10'd0;
@@ -444,14 +544,27 @@ module protocol_cpu_core (
       uo_out_reg            <= 8'd0;
       pending_lx_writeback  <= 1'b0;
       pending_lx_rd         <= 2'd0;
+      pending_lx_tid        <= 1'b0;
       halted                <= 1'b0;
     end else if (!halted) begin
+      // The deferred LOAD/LOADX writeback lands this cycle (rf_we).
+      pending_lx_writeback <= 1'b0;
+
+      for (k = 0; k < 2; k = k + 1)
+        if (park_q[k] && !rdy_q[k] && bg_done[k]) begin
+          rdy_q[k] <= 1'b1;
+          met_q[k] <= bg_met[k];
+          end_q[k] <= ser_rx_end;
+        end
+
       case (state)
 
         S_LOAD: begin
           if (start_rise) begin
             state      <= S_FETCH_LO;
-            pc         <= 9'd0;
+            cur        <= 1'b0;
+            pc_q[0]    <= 9'd0;
+            run_q[0]   <= 1'b1;
             uo_out_reg <= 8'd0;  // re-clear -- docs/architecture.md I/O reset section
           end else if (load_ack) begin
             if (host_go_fall) load_ack <= 1'b0;
@@ -463,10 +576,7 @@ module protocol_cpu_core (
           end
         end
 
-        S_FETCH_LO: begin
-          state <= S_FETCH_HI;
-          if (pending_lx_writeback) pending_lx_writeback <= 1'b0;
-        end
+        S_FETCH_LO: state <= S_FETCH_HI;
 
         S_FETCH_HI: begin
           ir_lo             <= mem_rdata;
@@ -474,33 +584,44 @@ module protocol_cpu_core (
           entering_execute  <= 1'b1;
         end
 
+        S_IDLE: begin
+          // cur has stopped; wait for the other (parked) thread to be ready.
+          if (oth_ready) begin
+            cur <= oth;
+            if (park_q[oth]) begin
+              state    <= S_EXECUTE;
+              resuming <= 1'b1;
+            end else begin
+              state    <= S_FETCH_LO;
+            end
+          end
+        end
+
         S_EXECUTE: begin
-          if (entering_execute) ir <= word;
+          if (entering_execute) ir_q[cur] <= word;
           entering_execute <= 1'b0;
 
           if (exec_done) begin
-            if (opcode == `OP_HALT) begin
-              // Freeze exactly here -- no state/pc/other update, ever
-              // again until reset (docs/isa.md HALT row: "stops
-              // fetching, no further state changes"). Every other
-              // register (uio_oe/uio_out included, via pin_ctrl.v's
-              // own sticky state that core.v simply stops updating)
-              // holds its last-driven value by construction.
-              halted <= 1'b1;
-            end else begin
-              state <= S_FETCH_LO;
-              pc    <= next_pc;
+            resuming <= 1'b0;
+            if (resuming) begin
+              park_q[cur] <= 1'b0;
+              rdy_q[cur]  <= 1'b0;
+            end
+
+            if (opcode != `OP_HALT) begin
+              pc_q[cur] <= next_pc;
 
               case (opcode)
-                `OP_CMP:     flag <= (ra_data == rb_data);
-                `OP_TESTBIT: flag <= ra_data[w_bitidx];
-                `OP_WAIT:    flag <= wait_condition_met ? 1'b0 : 1'b1;
-                `OP_ADD:     flag <= add_sum[8];
-                `OP_SRX:     flag <= !ser_rx_avail;
-                `OP_RR:      if (w_rr_fn == `RR_SUB) flag <= sub_diff[8];
-                `OP_ALUI2:   if (w_alui_sel) flag <= addi_sum[8];
-                `OP_CMPI:    flag <= w_alui_sel ? (ra_data < w_ldi_value)
-                                                : (ra_data == w_ldi_value);
+                `OP_CMP:     flag_q[cur] <= (ra_data == rb_data);
+                `OP_TESTBIT: flag_q[cur] <= ra_data[w_bitidx];
+                `OP_WAIT:    flag_q[cur] <= wait_met_eff ? 1'b0 : 1'b1;
+                `OP_ADD:     flag_q[cur] <= add_sum[8];
+                `OP_SRX:     flag_q[cur] <= !srx_avail_eff;
+                `OP_RR:      if (w_rr_fn == `RR_SUB) flag_q[cur] <= sub_diff[8];
+                `OP_ALUI2:   if (w_alui_sel) flag_q[cur] <= addi_sum[8];
+                `OP_CMPI:    flag_q[cur] <= w_alui_sel ? (ra_data < w_ldi_value)
+                                                       : (ra_data == w_ldi_value);
+                `OP_THREAD:  if (w_cond == `TH_TID) flag_q[cur] <= cur;
                 default: ;
               endcase
 
@@ -509,28 +630,73 @@ module protocol_cpu_core (
               // the bottom entry keeping its value. An orphan RET
               // flags misuse and leaves the depth at 0.
               if (is_call) begin
-                retaddr  <= pc + 9'd1;
-                ret_stk1 <= retaddr;
-                ret_stk2 <= ret_stk1;
-                ret_stk3 <= ret_stk2;
+                rs0_q[cur] <= pc + 9'd1;
+                rs1_q[cur] <= retaddr;
+                rs2_q[cur] <= ret_stk1;
+                rs3_q[cur] <= ret_stk2;
                 if (ret_depth == `RET_DEPTH) call_ret_misuse_flag <= 1'b1;
-                else                         ret_depth <= ret_depth + 3'd1;
+                else                         depth_q[cur] <= ret_depth + 3'd1;
               end else if (is_ret) begin
-                retaddr  <= ret_stk1;
-                ret_stk1 <= ret_stk2;
-                ret_stk2 <= ret_stk3;
+                rs0_q[cur] <= ret_stk1;
+                rs1_q[cur] <= ret_stk2;
+                rs2_q[cur] <= ret_stk3;
                 if (!return_valid) call_ret_misuse_flag <= 1'b1;
-                else               ret_depth <= ret_depth - 3'd1;
+                else               depth_q[cur] <= ret_depth - 3'd1;
               end
 
               if (opcode == `OP_LOAD || opcode == `OP_LOADX) begin
                 pending_lx_writeback <= 1'b1;
                 pending_lx_rd        <= w_rd;
+                pending_lx_tid       <= cur;
               end
 
               if (opcode == `OP_OUT) uo_out_reg <= ra_data;
 
               if (!opcode_recognized) illegal_op_flag <= 1'b1;
+
+              if (thr_start) begin
+                pc_q[oth]    <= w_addr;
+                depth_q[oth] <= 3'd0;
+                run_q[oth]   <= 1'b1;
+                park_q[oth]  <= 1'b0;
+                rdy_q[oth]   <= 1'b0;
+              end else if (thr_stop) begin
+                run_q[oth]   <= 1'b0;
+                park_q[oth]  <= 1'b0;
+                rdy_q[oth]   <= 1'b0;
+              end
+            end else begin
+              run_q[cur] <= 1'b0;   // HALT stops this thread only
+            end
+
+            // Next instruction slot.
+            if (oth_ready_next) begin
+              cur <= oth;
+              if (oth_resume) begin
+                state    <= S_EXECUTE;
+                resuming <= 1'b1;
+              end else begin
+                state    <= S_FETCH_LO;
+              end
+            end else if (opcode != `OP_HALT) begin
+              state <= S_FETCH_LO;
+            end else if (oth_run_next) begin
+              state <= S_IDLE;
+            end else begin
+              // Both threads stopped: freeze exactly here, as HALT on a
+              // single-thread core (docs/isa.md HALT row) -- no further
+              // state changes until reset.
+              halted <= 1'b1;
+            end
+          end else if (park_now) begin
+            park_q[cur] <= 1'b1;
+            rdy_q[cur]  <= 1'b0;
+            cur         <= oth;
+            if (park_q[oth]) begin
+              state    <= S_EXECUTE;
+              resuming <= 1'b1;
+            end else begin
+              state    <= S_FETCH_LO;
             end
           end
         end

@@ -12,9 +12,11 @@ protocol is a new program, loaded by the host after fabrication.
 
 | | |
 |---|---|
+| **Design write-up: why it looks like this, what it runs, its limits** | [docs/writeup.md](docs/writeup.md) |
 | Datasheet (pins, loading, host protocol, external parts) | [docs/info.md](docs/info.md) |
 | Instruction set | [docs/isa.md](docs/isa.md) |
 | Serial engine (USB low-speed bit level) | [docs/serial_engine.md](docs/serial_engine.md) |
+| Two hardware threads | [docs/threads.md](docs/threads.md) |
 | Architecture | [docs/architecture.md](docs/architecture.md) |
 | Protocol timing budget | [docs/protocol_timing.md](docs/protocol_timing.md) |
 | Assembler, example firmware, demo-board host library | [firmware/](firmware/README.md) |

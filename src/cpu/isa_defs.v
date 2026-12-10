@@ -104,7 +104,15 @@
 // Return stack depth (CALL pushes, RET pops; docs/isa.md Branch format).
 `define RET_DEPTH  4
 
-// 5'd29-5'd31: reserved/unimplemented. Decode as OP_NOP (see
+// Two hardware threads (docs/threads.md), branch format: cond selects
+// TSTART addr (other thread runs from addr) / TSTOP (other thread stops)
+// / TID (flag = own thread number); cond 11 is illegal.
+`define OP_THREAD 5'd29
+`define TH_START   2'b00
+`define TH_STOP    2'b01
+`define TH_TID     2'b10
+
+// 5'd30-5'd31: reserved/unimplemented. Decode as OP_NOP (see
 // "Undefined opcode behavior" below) -- never add a case for these,
 // let them fall through to the illegal-opcode default.
 
@@ -278,8 +286,8 @@
 `define BITSEL_BIT7  1'b1
 
 // ---------------------------------------------------------------------
-// Undefined opcode behavior (docs/isa.md): any of the 3 unassigned
-// 5-bit values (29-31), and RR function codes 6 and 7, decodes as OP_NOP and sets the sticky
+// Undefined opcode behavior (docs/isa.md): any of the 2 unassigned
+// 5-bit values (30-31), RR function codes 6 and 7, and THREAD cond 11, decodes as OP_NOP and sets the sticky
 // illegal-opcode flag (formal/debug-visibility only, not
 // firmware-readable). core.v's opcode case statement should have an
 // explicit `default` arm that does exactly this -- not rely on

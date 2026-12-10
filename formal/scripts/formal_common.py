@@ -89,7 +89,7 @@ EXTRA_SRCS = {
 # that needs it.
 DEBUG_PORTS = {
     "protocol_cpu_core": {
-        "state":                ("logic [1:0]", None),
+        "state":                ("logic [2:0]", None),
         "flag":                 ("logic", None),
         "illegal_op_flag":      ("logic", None),
         "call_ret_misuse_flag": ("logic", None),
@@ -142,6 +142,34 @@ DEBUG_PORTS = {
         "ret_stk2":             ("logic [8:0]", None),
         "ret_stk3":             ("logic [8:0]", None),
         "ret_depth":            ("logic [2:0]", None),
+        # Added for the two-thread core (docs/threads.md): the commit strobe
+        # and the TSTART decode, used ONLY by the single-thread props
+        # files' one assume "TSTART never commits" (thread 1 never runs).
+        "exec_commit":          ("logic", None),
+        "thr_start":            ("logic", None),
+        # Added for agent_core_threads_props.v (docs/threads.md): the slot
+        # owner, the resume marker, the decoded word, the per-thread
+        # arrays (element t = thread t) and the regfile write port's thread
+        # bit plus the deferred LOAD/LOADX writeback's tag. Asserted on;
+        # `word` is only used to name the committing instruction.
+        "cur":                  ("logic", None),
+        "resuming":             ("logic", None),
+        "word":                 ("logic [15:0]", None),
+        "pc_q":                 ("logic [1:0][8:0]", 2),
+        "ir_q":                 ("logic [1:0][15:0]", 2),
+        "flag_q":               ("logic [1:0]", 2),
+        "rs0_q":                ("logic [1:0][8:0]", 2),
+        "rs1_q":                ("logic [1:0][8:0]", 2),
+        "rs2_q":                ("logic [1:0][8:0]", 2),
+        "rs3_q":                ("logic [1:0][8:0]", 2),
+        "depth_q":              ("logic [1:0][2:0]", 2),
+        "run_q":                ("logic [1:0]", 2),
+        "park_q":               ("logic [1:0]", 2),
+        "rdy_q":                ("logic [1:0]", 2),
+        "met_q":                ("logic [1:0]", 2),
+        "end_q":                ("logic [1:0]", 2),
+        "rf_wtid":              ("logic", None),
+        "pending_lx_tid":       ("logic", None),
     },
     # Added for agent_cycle_counter_timing_props.v's induction-
     # strengthening invariants (ghost model <-> real count), assert-only.
@@ -216,6 +244,8 @@ CHILD_DEBUG_PORTS = {
     "protocol_cpu_core": {
         "rf_regs":   ("u_regfile", "regfile", "regs", "logic [3:0][7:0]", 4),
         "cnt_count": ("u_cycle_counter", "cycle_counter", "count", "logic [23:0]", None),
+        # thread 1's countdown (agent_core_threads_props.v, assert-only)
+        "cnt_count1": ("u_cycle_counter1", "cycle_counter", "count", "logic [23:0]", None),
     },
 }
 
@@ -230,6 +260,12 @@ def generate_child_copies(target_module, used):
     for child, entries in by_child.items():
         text = _strip_comments(find_module_file(child).read_text())
         _o, close_idx = _find_port_list_span(text, child)
+        # one dbg_<sig> port per child signal, however many instances of
+        # the child are observed (e.g. both core cycle_counter instances)
+        seen = {}
+        for _nm, _i, sig, ty, n in entries:
+            seen.setdefault(sig, (ty, n))
+        entries = [(None, None, sig, ty, n) for sig, (ty, n) in seen.items()]
         ports = ",\n".join(f"    output {ty} dbg_{sig}" for _nm, _i, sig, ty, _n in entries)
         text = text[:close_idx] + ",\n" + ports + "\n" + text[close_idx:]
         lines = []

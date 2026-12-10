@@ -216,9 +216,15 @@ def generate_program(
     call_prob: float = DEFAULT_CALL_PROB,
     max_delay_mantissa: dict | None = None,
     max_wait_mantissa: dict | None = None,
+    origin: int = 0,
+    extra_blocks=None,
 ) -> list[int]:
     """Returns a list of 16-bit instruction words. Deterministic in
-    `seed` alone (own random.Random instance, no global state)."""
+    `seed` alone (own random.Random instance, no global state).
+    `origin` places the program at that word address (a second
+    thread's code, test/random_threads.py); `extra_blocks(rng)`, if
+    given, may return a leaf-position word to use instead of a random
+    leaf (THREAD instructions there)."""
     rng = random.Random(seed)
     max_delay_mantissa = max_delay_mantissa or DEFAULT_MAX_DELAY_MANTISSA
     max_wait_mantissa = max_wait_mantissa or DEFAULT_MAX_WAIT_MANTISSA
@@ -279,7 +285,8 @@ def generate_program(
         label = target_labels.get(i)
         kind = bt["kind"]
         if kind == _BLOCK_LEAF:
-            entries.append((label, _gen_leaf_word(rng, max_delay_mantissa, max_wait_mantissa)))
+            w = extra_blocks(rng) if extra_blocks else None
+            entries.append((label, w if w is not None else _gen_leaf_word(rng, max_delay_mantissa, max_wait_mantissa)))
         elif kind == _BLOCK_BRANCH:
             cond = bt["cond"]
             tgt_label = target_labels[branch_targets[i]]
@@ -322,8 +329,8 @@ def generate_program(
                     entries.append((None, (lambda L, k=k: asm.call(L[f"sub_{k + 1}"]))))
             entries.append((None, asm.ret()))
 
-    words = asm.assemble(entries)
-    assert len(words) <= PROGRAM_WORD_LIMIT, f"seed {seed}: program has {len(words)} words, limit {PROGRAM_WORD_LIMIT}"
+    words = asm.assemble(entries, origin)
+    assert origin + len(words) <= PROGRAM_WORD_LIMIT, f"seed {seed}: program has {len(words)} words, limit {PROGRAM_WORD_LIMIT}"
     return words
 
 
@@ -335,6 +342,7 @@ _OPCODE_NAMES = {
     asm.OP_LOOP: "LOOP", asm.OP_CMP: "CMP", asm.OP_LOADX: "LOADX",
     asm.OP_XOR: "XOR", asm.OP_ADD: "ADD",
     asm.OP_RR: "RR", asm.OP_ALUI: "ALUI", asm.OP_ALUI2: "ALUI2", asm.OP_CMPI: "CMPI",
+    asm.OP_THREAD: "THREAD",
 }
 
 
@@ -390,6 +398,9 @@ def disassemble(word: int) -> str:
         if fn > asm.RR_JR:
             return f"ILLEGAL(RR fn {fn}) operand={rest:#05x}"
         return f"{('AND', 'OR', 'SUB', 'MOV', 'STOREX')[fn]} R{rd}, R{rs}"
+    if opcode == asm.OP_THREAD:
+        cond = rest & 0x3
+        return (f"TSTART {(rest >> 2) & 0x1FF}", "TSTOP", "TID", f"ILLEGAL(THREAD cond 3) operand={rest:#05x}")[cond]
     if opcode in (asm.OP_ALUI, asm.OP_ALUI2, asm.OP_CMPI):
         sel = (rest >> 8) & 1
         mn = {asm.OP_ALUI: ("ANDI", "ORI"), asm.OP_ALUI2: ("XORI", "ADDI"), asm.OP_CMPI: ("CMPI", "CMPLTI")}[opcode][sel]

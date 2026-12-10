@@ -67,6 +67,8 @@ against an independent model of the other end:
 | `swd.asm` | SWD host (ARM debug): line reset, DP/AP reads and writes, e.g. a Cortex-M's IDCODE |
 | `jtag.asm` | JTAG host (IEEE 1149.1): TAP reset, IR/DR scans of 1-255 bits, e.g. a scan chain's IDCODEs |
 | `usb_kbd.asm` | USB low-speed (1.5 Mbit/s) HID keyboard: plugs into a PC, enumerates and types a line of text; uses the serial engine |
+| `lin_responder.asm` | LIN 2.x responder node, 19200 baud: break detection, PID parity, enhanced checksum; subscribes to one ID, publishes another. Written from the LIN spec after the ISA was fixed, in 77 words |
+| `i2c_uart_bridge.asm` | two protocols at once on the two hardware threads: an I2C target whose written bytes come out of a 57600-baud UART |
 | `ws2812.asm` | WS2812 LED chain driver (up to 85 LEDs): a protocol the chip wasn't designed for, in 20 instructions |
 
 ## How to test

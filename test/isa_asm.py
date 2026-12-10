@@ -51,6 +51,12 @@ RR_JR = 5
 
 RET_DEPTH = 4
 
+# Two hardware threads (docs/threads.md): branch format, cond selects.
+OP_THREAD = 29
+TH_START = 0b00
+TH_STOP = 0b01
+TH_TID = 0b10
+
 COND_JMP = 0b00
 COND_BEQ = 0b01
 COND_BNE = 0b10
@@ -283,6 +289,21 @@ def cmplti(rd: int, imm8: int) -> int:
     return _ri(OP_CMPI, rd, 1, imm8)
 
 
+def tstart(addr: int) -> int:
+    """The other thread runs from word addr."""
+    return _word(OP_THREAD, ((addr & 0x1FF) << 2) | TH_START)
+
+
+def tstop() -> int:
+    """The other thread stops."""
+    return _word(OP_THREAD, TH_STOP)
+
+
+def tid() -> int:
+    """flag = the executing thread's number."""
+    return _word(OP_THREAD, TH_TID)
+
+
 def assemble(entries: list, origin: int = 0) -> list[int]:
     """entries: list of (label_or_None, word_or_callable). Each entry is
     exactly one instruction (no pseudo-ops), so an entry's list index is
@@ -293,7 +314,8 @@ def assemble(entries: list, origin: int = 0) -> list[int]:
     computed word indices, which is exactly the kind of arithmetic
     that's easy to get wrong (and easy to get wrong *silently* -- an
     off-by-one branch target still assembles and still runs, it just
-    tests the wrong thing)."""
+    tests the wrong thing). `origin` is the word address of the first
+    entry, for code placed after other code (a second thread's)."""
     labels = {}
     for i, (label, _word) in enumerate(entries):
         if label is not None:

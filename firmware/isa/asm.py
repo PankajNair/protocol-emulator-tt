@@ -53,6 +53,9 @@ Syntax (follows docs/isa.md's own examples):
     ADDI Rd, imm8                 Rd = Rd + imm8 mod 256, flag = carry out
     CMPI Rd, imm8                 flag = (Rd == imm8)
     CMPLTI Rd, imm8               flag = (Rd < imm8), unsigned
+    TSTART label                  the other hardware thread runs from label
+    TSTOP                         the other thread stops
+    TID                           flag = this thread's number (docs/threads.md)
     SCFG Rs, k | SRD Rd, k        serial engine config/command k <- Rs;
                                   Rd <- status/CRC byte k (docs/serial_engine.md)
     STX Rs                        queue Rs for transmission (blocks while full)
@@ -402,6 +405,12 @@ def assemble(text: str, defines: dict[str, int] | None = None, name: str = "<asm
             enc = {"ANDI": asm.andi, "ORI": asm.ori, "XORI": asm.xori, "ADDI": asm.addi,
                    "CMPI": asm.cmpi, "CMPLTI": asm.cmplti}[mn]
             w = enc(_reg(o[0], where), v)
+        elif mn == "TSTART":
+            need(o, 1, where, "TSTART label")
+            w = asm.tstart(label(o[0], where))
+        elif mn in ("TSTOP", "TID"):
+            need(o, 0, where, mn)
+            w = (asm.tstop if mn == "TSTOP" else asm.tid)()
         elif mn in ("SCFG", "SRD"):
             need(o, 2, where, f"{mn} R, k")
             k = val(o[1], where)

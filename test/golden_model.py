@@ -341,7 +341,15 @@ def step(state: SequencerState, word: int, io_read=None, abs_cycle: int | None =
         a, k = s.regs[f["rd"]], f["ldi_value"]
         s.flag = (a < k) if f["alui_sel"] else (a == k)
 
-    elif 29 <= op <= 31:
+    elif op == asm.OP_THREAD:
+        # Two hardware threads: TSTART/TSTOP/TID act on the other thread
+        # or name this one -- golden_threads.py; a single-thread model
+        # only knows the illegal cond 11.
+        if f["cond"] != 0b11:
+            raise IllegalOpcode(f"THREAD {word:#06x} needs golden_threads.py")
+        s.illegal_op_flag = True
+
+    elif 30 <= op <= 31:
         s.illegal_op_flag = True
 
     else:

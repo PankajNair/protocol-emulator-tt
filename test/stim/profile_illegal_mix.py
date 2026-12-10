@@ -1,7 +1,8 @@
 # SPDX-FileCopyrightText: © 2026 Pankaj Nair
 # SPDX-License-Identifier: Apache-2.0
-"""STIM_PROFILE=illegal_mix -- reserved encodings (opcodes 29-31, and
-RR functions 6/7 since ISA v2; 25-31 before it) sprinkled into
+"""STIM_PROFILE=illegal_mix -- reserved encodings (opcodes 30-31, RR
+functions 6/7 and THREAD cond 11 since ISA v2 and the threads; 25-31
+before them) sprinkled into
 otherwise-normal programs (test/stim/AGENT_CONTRACT.md requested
 profile #3).
 
@@ -14,8 +15,9 @@ debug_flag_bins.illegal_op are EXPECTED_OPEN.
 Real-world condition modelled: a corrupted firmware image -- a bit-rot
 or bad-flash word, a garbled boot-stream byte, or execution running
 into data. Such words don't have tidy operands, so every reserved word
-gets a reserved opcode (29..31) with uniformly random 11 operand bits,
-or an RR word with function 6 or 7 and random other bits. That matters beyond realism: the RTL decodes operand
+gets a reserved opcode (30..31) with uniformly random 11 operand bits,
+an RR word with function 6 or 7, or a THREAD word with cond 11, each
+with random other bits. That matters beyond realism: the RTL decodes operand
 fields combinationally regardless of opcode, so a reserved word whose
 rd/pin/imm bits look like a real instruction's is exactly where a
 leaked side effect (a register/pin/flag/timer write gated on the wrong
@@ -63,7 +65,7 @@ import random
 import isa_asm as asm
 import random_gen
 
-RESERVED_OPCODES = range(29, 32)
+RESERVED_OPCODES = range(30, 32)
 EXTRA_MAX = 3
 MAX_FRACTION = 0.12  # of eligible leaf words
 
@@ -73,8 +75,11 @@ def _op(w: int) -> int:
 
 
 def reserved_word(rng: random.Random) -> int:
-    if rng.random() < 0.25:  # RR with an illegal function code
+    r = rng.random()
+    if r < 0.25:  # RR with an illegal function code
         return (asm.OP_RR << 11) | (rng.getrandbits(8) << 3) | rng.choice((6, 7))
+    if r < 0.4:   # THREAD with the illegal cond 11
+        return (asm.OP_THREAD << 11) | (rng.getrandbits(9) << 2) | 0b11
     return (rng.choice(RESERVED_OPCODES) << 11) | rng.getrandbits(11)
 
 

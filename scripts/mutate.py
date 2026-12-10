@@ -101,8 +101,8 @@ MUTANTS = [
         desc="WAIT tie: timeout wins over condition-met",
         hazard="WAIT boundary rule (isa.md: condition-met wins on expiry cycle)",
         bug_ref="docs/isa.md WAIT row",
-        edits=[("`OP_WAIT:    flag <= wait_condition_met ? 1'b0 : 1'b1;",
-                "`OP_WAIT:    flag <= (wait_has_timeout && cnt_expired) ? 1'b1 : (wait_condition_met ? 1'b0 : 1'b1);")],
+        edits=[("`OP_WAIT:    flag_q[cur] <= wait_met_eff ? 1'b0 : 1'b1;",
+                "`OP_WAIT:    flag_q[cur] <= (wait_has_timeout && cnt_expired) ? 1'b1 : (wait_met_eff ? 1'b0 : 1'b1);")],
     ),
     dict(
         id=7, file="cpu/core.v",
@@ -114,11 +114,11 @@ MUTANTS = [
     ),
     dict(
         id=8, file="cpu/core.v",
-        desc="opcode 29 treated as recognized (no illegal flag)",
+        desc="opcode 30 treated as recognized (no illegal flag)",
         hazard="illegal-opcode detection boundary (isa.md Undefined opcode)",
-        bug_ref="test_illegal_opcode_sets_flag (v1: opcode 25, before ISA v2)",
-        edits=[("wire opcode_recognized = (opcode <= 5'd28) &&",
-                "wire opcode_recognized = (opcode <= 5'd29) &&")],
+        bug_ref="test_illegal_opcode_sets_flag (25 before ISA v2, 29 before the threads)",
+        edits=[("wire opcode_recognized = (opcode <= 5'd29) &&",
+                "wire opcode_recognized = (opcode <= 5'd30) &&")],
     ),
     dict(
         id=9, file="io/pin_ctrl.v",
@@ -140,8 +140,8 @@ MUTANTS = [
         desc="LOOP writes the shared flag",
         hazard="flag-writer set stays CMP/TEST-bit/WAIT only (isa.md LOOP row)",
         bug_ref="test_loop_does_not_touch_flag",
-        edits=[("`OP_TESTBIT: flag <= ra_data[w_bitidx];",
-                "`OP_TESTBIT: flag <= ra_data[w_bitidx];\n                `OP_LOOP:    flag <= loop_taken;")],
+        edits=[("`OP_TESTBIT: flag_q[cur] <= ra_data[w_bitidx];",
+                "`OP_TESTBIT: flag_q[cur] <= ra_data[w_bitidx];\n                `OP_LOOP:    flag_q[cur] <= loop_taken;")],
     ),
     dict(
         id=12, file="cpu/core.v",
@@ -279,15 +279,15 @@ MUTANTS = [
         desc="ADD leaves the flag untouched (no carry out)",
         hazard="ADD's carry (docs/isa.md ADD row): multi-byte sums, BEQ/BNE on carry",
         bug_ref="ISA extension 2026-10-23; test_add_carry, random differential",
-        edits=[("                `OP_ADD:     flag <= add_sum[8];\n", "")],
+        edits=[("                `OP_ADD:     flag_q[cur] <= add_sum[8];\n", "")],
     ),
     dict(
         id=29, file="cpu/core.v",
         desc="XOR clears the flag",
         hazard="XOR must not touch the flag: a flag set before an XOR (CRC loops) survives it",
         bug_ref="ISA extension 2026-10-23; test_xor, random differential",
-        edits=[("                `OP_ADD:     flag <= add_sum[8];",
-                "                `OP_ADD:     flag <= add_sum[8];\n                `OP_XOR:     flag <= 1'b0;")],
+        edits=[("                `OP_ADD:     flag_q[cur] <= add_sum[8];",
+                "                `OP_ADD:     flag_q[cur] <= add_sum[8];\n                `OP_XOR:     flag_q[cur] <= 1'b0;")],
     ),
     # ---- serial engine (docs/serial_engine.md), added with it 2026-11-04
     dict(
@@ -350,8 +350,8 @@ MUTANTS = [
         desc="SRX reports flag 0 on end of packet / timeout",
         hazard="firmware can't tell a byte from the end of a packet",
         bug_ref="serial engine 2026-11-04; test_ser, test_usb_kbd",
-        edits=[("                `OP_SRX:     flag <= !ser_rx_avail;",
-                "                `OP_SRX:     flag <= 1'b0;")],
+        edits=[("                `OP_SRX:     flag_q[cur] <= !srx_avail_eff;",
+                "                `OP_SRX:     flag_q[cur] <= 1'b0;")],
     ),
     dict(
         id=38, file="io/pin_ctrl.v",
@@ -383,22 +383,22 @@ MUTANTS = [
         desc="SUB flag is the inverted borrow",
         hazard="SUB/BEQ as less-than (isa.md RR row)",
         bug_ref="test_rr_sub_borrow",
-        edits=[("if (w_rr_fn == `RR_SUB) flag <= sub_diff[8];",
-                "if (w_rr_fn == `RR_SUB) flag <= !sub_diff[8];")],
+        edits=[("if (w_rr_fn == `RR_SUB) flag_q[cur] <= sub_diff[8];",
+                "if (w_rr_fn == `RR_SUB) flag_q[cur] <= !sub_diff[8];")],
     ),
     dict(
         id=42, file="cpu/core.v",
         desc="CALL does not push the old top down",
         hazard="nested subroutines return to the wrong place (isa.md return stack)",
         bug_ref="test_call_ret_nested_four_deep",
-        edits=[("                ret_stk1 <= retaddr;\n", "")],
+        edits=[("                rs1_q[cur] <= retaddr;\n", "")],
     ),
     dict(
         id=43, file="cpu/core.v",
         desc="RET does not pop the bottom entry up",
         hazard="the fourth-deep return address is lost (isa.md return stack)",
         bug_ref="test_call_ret_nested_four_deep",
-        edits=[("ret_stk2 <= ret_stk3;", "ret_stk2 <= 9'd0;")],
+        edits=[("rs2_q[cur] <= ret_stk3;", "rs2_q[cur] <= 9'd0;")],
     ),
     dict(
         id=44, file="cpu/core.v",
@@ -427,7 +427,7 @@ MUTANTS = [
         desc="ADDI leaves the flag alone",
         hazard="multi-byte add with a constant loses its carry (isa.md ALUI2 row)",
         bug_ref="test_alu_immediates",
-        edits=[("`OP_ALUI2:   if (w_alui_sel) flag <= addi_sum[8];", "`OP_ALUI2:   ;")],
+        edits=[("`OP_ALUI2:   if (w_alui_sel) flag_q[cur] <= addi_sum[8];", "`OP_ALUI2:   ;")],
     ),
     dict(
         id=48, file="cpu/core.v",
@@ -449,6 +449,69 @@ MUTANTS = [
         hazard="register copy is a no-op (isa.md RR row)",
         bug_ref="test_rr_and_or_mov",
         edits=[("`RR_MOV: begin reg_w_en = 1'b1; reg_w_data = rb_data;", "`RR_MOV: begin reg_w_en = 1'b1; reg_w_data = ra_data;")],
+    ),
+    # Two hardware threads (docs/threads.md): one bug per scheduler /
+    # isolation rule.
+    dict(
+        id=51, file="cpu/core.v",
+        desc="deferred LOAD/LOADX writeback lands in the current thread's register",
+        hazard="a thread's LOAD result written into the other thread's register file",
+        bug_ref="test_random_threads; test_thread_mailbox_and_load_writeback",
+        edits=[("wire       rf_wtid  = pending_lx_writeback ? pending_lx_tid : cur;",
+                "wire       rf_wtid  = cur;")],
+    ),
+    dict(
+        id=52, file="cpu/core.v",
+        desc="a parked WAIT always latches 'condition met'",
+        hazard="a parked WAIT that timed out reports success (threads.md rule 4)",
+        bug_ref="test_random_threads",
+        edits=[("met_q[k] <= bg_met[k];", "met_q[k] <= 1'b1;")],
+    ),
+    dict(
+        id=53, file="cpu/core.v",
+        desc="a blocked instruction parks even with the other thread not ready",
+        hazard="single-thread timing broken; a lone thread parks into nothing (threads.md rule 3)",
+        bug_ref="test.py timing tests; test_thread_parked_delay_bound",
+        edits=[("wire park_now    = (state == S_EXECUTE) && !exec_done && !resuming && oth_ready;",
+                "wire park_now    = (state == S_EXECUTE) && !exec_done && !resuming && run_q[oth];")],
+    ),
+    dict(
+        id=54, file="cpu/core.v",
+        desc="TSTART keeps the other thread's return stack",
+        hazard="a restarted thread's RET goes to its old caller (isa.md row 29)",
+        bug_ref="test_random_threads",
+        edits=[("                depth_q[oth] <= 3'd0;\n", "")],
+    ),
+    dict(
+        id=55, file="cpu/core.v",
+        desc="HALT stops both threads",
+        hazard="one protocol's HALT kills the other (threads.md Thread states)",
+        bug_ref="test_thread_start_private_registers",
+        edits=[("run_q[cur] <= 1'b0;   // HALT stops this thread only",
+                "begin run_q[0] <= 1'b0; run_q[1] <= 1'b0; end")],
+    ),
+    dict(
+        id=56, file="cpu/core.v",
+        desc="no alternation: the other thread gets a turn only at TSTART or HALT",
+        hazard="one busy thread starves the other (threads.md rule 2/6)",
+        bug_ref="test_thread_alternation",
+        edits=[("            if (oth_ready_next) begin",
+                "            if (oth_ready_next && (opcode == `OP_HALT || thr_start)) begin")],
+    ),
+    dict(
+        id=57, file="cpu/core.v",
+        desc="TID reports the other thread's number",
+        hazard="a shared subroutine serves the wrong thread (isa.md row 29)",
+        bug_ref="test_thread_tid_shared_subroutine",
+        edits=[("`OP_THREAD:  if (w_cond == `TH_TID) flag_q[cur] <= cur;",
+                "`OP_THREAD:  if (w_cond == `TH_TID) flag_q[cur] <= !cur;")],
+    ),
+    dict(
+        id=58, file="cpu/core.v",
+        desc="thread 0's DELAY/WAIT/SRX also reloads thread 1's timer",
+        hazard="a parked thread's timeout restarted by the other thread",
+        bug_ref="test_random_threads",
+        edits=[("      .load    (cnt_load && cur),", "      .load    (cnt_load),")],
     ),
 ]
 
@@ -496,13 +559,16 @@ def rebuild(test_dir: Path) -> bool:
 
 def run_fast_sample(seeds: int, test_dir: Path, board: bool = True,
                     stop_on_fail: bool = True) -> tuple[bool, str]:
-    """Directed (incl. UART end-to-end), random differential, and -- unless
+    """Directed (incl. UART end-to-end), random differential (one thread
+    and two), and -- unless
     board=False -- the board testbench (loopback self-test, two-chip UART
     link, I2C, SPI against slave models). A mutant survives only if all
     of them pass; with stop_on_fail the suites after the first failure
     are skipped (reported as SKIP)."""
     suites = [("directed", "rm -f results.xml && make"),
-              ("seeds", f"rm -f results.xml && SEEDS={seeds} make random")]
+              ("seeds", f"rm -f results.xml && SEEDS={seeds} make random"),
+              # two hardware threads: every commit replayed on golden_threads.py
+              ("threads", f"rm -f results.xml && SEEDS={seeds} make threads")]
     if board:
         # Separate toplevel and build dir: rebuild it from the (mutated) src.
         suites.append(("board", "rm -rf sim_build/board results.xml && make board"))
@@ -552,7 +618,7 @@ def main() -> int:
         return 1
 
     jobs = max(1, min(args.jobs, len(mutants)))
-    suites = f"directed + SEEDS={args.seeds}" + ("" if args.no_board else " + board")
+    suites = f"directed + SEEDS={args.seeds} + threads" + ("" if args.no_board else " + board")
     with tempfile.TemporaryDirectory(prefix="mutate_") as tmp:
         trees = [make_tree(Path(tmp) / f"job{i}") for i in range(jobs)]
 

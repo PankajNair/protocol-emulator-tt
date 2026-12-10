@@ -34,6 +34,7 @@ module tt_um_pankajnair_protocol_emulator (
   wire       outb_en;
   wire       outb_bit;
   wire       pin_read;
+  wire [7:0] uio_sync;
   wire [7:0] ui_in_sync;
   wire       start_rise, start_fall;
   wire       host_go_rise, host_go_fall;
@@ -59,6 +60,7 @@ module tt_um_pankajnair_protocol_emulator (
       .outb_en     (outb_en),
       .outb_bit    (outb_bit),
       .pin_read    (pin_read),
+      .uio_sync    (uio_sync),
       .ui_in_sync  (ui_in_sync),
       .start_rise  (start_rise),
       .start_fall  (start_fall),
@@ -102,6 +104,7 @@ module tt_um_pankajnair_protocol_emulator (
       .outb_en     (outb_en),
       .outb_bit    (outb_bit),
       .pin_read    (pin_read),
+      .uio_sync    (uio_sync),
       .start_rise  (start_rise),
       .start_fall  (start_fall),
       .host_go_rise(host_go_rise),

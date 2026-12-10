@@ -2,7 +2,7 @@
 role: spec-conformance
 write_scope: spec_tests
 protected_paths: [docs, test]
-spec: [docs/isa.md, docs/architecture.md, docs/protocol_timing.md, docs/info.md, docs/serial_engine.md]
+spec: [docs/isa.md, docs/architecture.md, docs/protocol_timing.md, docs/info.md, docs/serial_engine.md, docs/threads.md]
 harness: [test/tb.v]
 interface: "tb's regs/wires only: clk, rst_n, ena, ui_in[7:0], uio_in[7:0] (drive); uo_out[7:0], uio_out[7:0], uio_oe[7:0] (observe). Nothing below user_project."
 output_naming: "spec_tests/test_spec_conformance.py (one cocotb module; helpers may go in spec_tests/spec_helpers.py)"

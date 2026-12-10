@@ -27,10 +27,13 @@ import os
 import sys
 
 EXPECTED_OPEN = {
-    # Default generator never emits reserved opcodes 29-31 or RR functions 6/7; test.py's
+    # THREAD (two hardware threads) is not in the single-thread generator's
+    # scope; test_random_threads.py and test_threads.py cover it.
+    # Default generator never emits reserved opcodes 30-31, RR functions
+    # 6/7 or THREAD cond 11; test.py's
     # test_illegal_opcode* cover NOP-fallthrough + sticky flag, and
     # STIM_PROFILE=illegal_mix reaches this bin and debug_flag_bins.illegal_op.
-    "opcode_bins": {"ILLEGAL"},
+    "opcode_bins": {"ILLEGAL", "THREAD"},
     # random_gen.py makes both return-stack misuses structurally
     # unreachable (subroutine chains at most 4 deep, RET only via CALL)
     # and never emits illegal encodings; test.py's directed misuse and
