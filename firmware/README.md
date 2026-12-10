@@ -97,6 +97,32 @@ the brief.
   independent UART receiver decodes pin 2, at 100 and 400 kHz, with the
   I2C bus kept busy while the UART is still sending; worst UART edge 7%
   of a bit from the ideal grid (limit 10%).
+- `protocols/modbus_server.asm` -- Modbus RTU server (slave) at address
+  0x11, 19200 baud 8N2 (the spec's no-parity form), TX/RX on pins 2/3 and
+  an RS-485 driver enable on pin 0 (high only while replying). Eight
+  16-bit holding registers: function 03 (read, quantity 1-8 here, 1-125
+  accepted by the range checks) and 06 (write, echoed); exception 01 for
+  any other function, 02 for a register out of range, 03 for a bad
+  quantity; broadcast (address 0) writes done silently, reads never
+  answered. Frames are delimited by silence as RTU defines: 3.5
+  characters before a frame, a gap over 1.5 characters inside one drops
+  it. CRC-16/MODBUS bit by bit (`AND`/`XOR`/`SHIFT`); a frame is good if
+  the CRC over all of it, its CRC included, is 0. Verified by
+  `test/test_modbus_server.py` against a client model written from the
+  Modbus serial-line spec, with its own CRC: reads, writes, the three
+  exception codes, a foreign address, a bad CRC, a frame broken by a
+  2-character gap (dropped), a 1-character gap (accepted), broadcast
+  write and read, and that the driver is enabled only while replying.
+- `protocols/sd_spi.asm` -- SD card reader in SPI mode (pins as
+  `spi.asm`): 80 start-up clocks, CMD0, CMD8 (v2 check), CMD55+ACMD41
+  until ready, CMD58 (OCR, CCS: SDHC block addressing or SDSC byte
+  addressing), then CMD17 single-block reads on request; the 512 bytes
+  go to the host and the CRC16 is checked. Every command carries a
+  computed CRC7. Its subroutines live in the data region (`.org`).
+  Verified by `test/test_sd_spi.py` against a card model written from
+  the SD Physical Layer spec (stricter than a real card: it checks every
+  command's CRC7), with random response and data-token delays, for both
+  SDHC and SDSC, including a corrupted data CRC (reported as status 6).
 - `protocols/lin_responder.asm` -- LIN 2.x responder (slave) node,
   19200 baud, TX/RX on pins 2/3 to a LIN transceiver: break detection
   (>= 11 dominant bits), sync, protected identifier, enhanced checksum;
