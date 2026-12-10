@@ -1,8 +1,9 @@
 # Instruction Set Architecture
 
 Status: word width, register file, instruction formats, and the full
-25-opcode table are **locked** (19 until `XOR`/`ADD` were added,
-2026-10-23; 21 until the serial engine's four, 2026-11-04). The first 16 were validated by a
+29-opcode table are **locked** (19 until `XOR`/`ADD` were added,
+2026-10-23; 21 until the serial engine's four, 2026-11-04; 25 until
+ISA v2, 2026-12, see "ISA v2" below). The first 16 were validated by a
 100-scenario adversarial generate/implement/verify audit (two-role
 agent workflow) across UART/SPI/I2C master-mode operation -- 85/100
 clean, 15 flagged issues, all traced to firmware-authoring bugs or
@@ -79,6 +80,11 @@ protocol-bit-banging primitives the audit's scenario generator targets.
   write port) --
   none of the three change the port-count conclusion.
 - **Reset value: all registers 0.**
+- **ISA v2 (2026-12)** fills in the rest of a small ALU: `AND`, `OR`,
+  `SUB` and `MOV` between registers, and `ANDI`/`ORI`/`XORI`/`ADDI`/
+  `CMPI`/`CMPLTI` against an 8-bit constant, so masking a field or
+  comparing a byte with a constant no longer costs one of the four
+  registers for an `LDI`. See "ISA v2" below.
 - **Resolved (2026-10-23): `XOR` and `ADD` added** (opcodes 19 and 20,
   reg-reg format), taking the one-instruction option above rather than a
   CRC peripheral: a generic ALU pair keeps every checksum a firmware
@@ -108,7 +114,7 @@ protocol-bit-banging primitives the audit's scenario generator targets.
 ## Instruction formats
 
 Three formats share the 16-bit word; opcode field is always 5 bits (32
-encodings, 25 currently in use -- see the Opcode table's
+encodings, 29 currently in use -- see the Opcode table's
 `value` column for the numeric assignment).
 
 **Field order is MSB-first**, matching every format header below
@@ -161,7 +167,7 @@ condition select:
 | `00` | always (JMP) |
 | `01` | if flag set (BEQ) |
 | `10` | if flag clear (BNE) |
-| `11` | call (push return address to the depth-1 return register, then jump) |
+| `11` | call (push the return address onto the 4-entry return stack, then jump) |
 
 `addr(9)` is 9 bits wide (0-511 encodable). The program region is
 words 0-255 ("Data memory" below); words 256-511 are the data
@@ -176,84 +182,69 @@ assembler still stops a program at word 255. (Until 2026-11-04 this
 paragraph called anything past word 255 a firmware-discipline
 violation; the hardware behaviour has not changed.)
 
-What the hardware does there: the PC, the CALL return register and
+What the hardware does there: the PC, the return stack entries and
 next-PC are all 9 bits, and word `w` is fetched from bytes `2w`/`2w+1`.
 A branch, CALL, RET or fall-through past word 255 lands in words
 256-511, fetches the data region (bytes 512-1023) and executes it like
 any other code. Falling through from word 255 goes to 256, not 0, and
 a CALL from there returns to the full 9-bit address.
 
-`RET` is a separate 0-operand opcode (jumps to the return-address
-register, no operand needed).
+`RET` is a separate 0-operand opcode (pops the return stack and jumps
+to the popped address, no operand needed).
 
-**CALL/RET: depth-1 return-address register, no return stack.** Locked
-for now -- cheap, covers "one shared subroutine, called in a loop,
-never nested" (e.g. I2C's `send_byte` routine, reused across UART/SPI/
-I2C too). Widen to a small 2-4 level return stack later only if a
-stretch protocol actually needs nested calls (e.g. a CAN frame routine
-calling a bit-stuff-check routine calling a CRC-shift routine).
+**CALL/RET: a 4-entry return stack** (ISA v2, 2026-12; until then a
+single return-address register). `CALL` pushes its own address + 1 and
+jumps; `RET` pops the top entry and jumps to it. Subroutines may
+therefore nest four deep -- a protocol routine calling a byte routine
+calling a bit routine calling a delay routine.
 
-**A second `CALL` while one return address is already pending silently
-overwrites it -- no protection, no flag.** This is the obvious
-consequence of "no return stack," not a new decision, but it wasn't
-written down as an explicit limitation like the full-duplex/CRC-LFSR
-ones were, so: stated here. Firmware must not nest calls; nothing in
-hardware stops it from trying.
+- **Push** shifts every entry down one place. A fifth pending `CALL`
+  drops the oldest return address (the bottom entry) -- nothing in
+  hardware stops it, but it is flagged, below.
+- **Pop** shifts every entry up one place; the bottom entry keeps its
+  value.
+- **Reset:** all four entries 0, nothing pending.
 
 **`CALL` also silently clobbers the shared flag if the subroutine uses
-`CMP`/`TEST-bit`/`WAIT`/`ADD`/`SRX` internally** (every `WAIT` writes the flag, not
-just a timed one -- see its row). Concretely: `TEST-bit R0,7` / `CALL
-send_byte` / `BEQ was_one` -- if `send_byte` does its own `TEST-bit`/
-`CMP`/`WAIT`/`ADD`/`SRX` anywhere (likely, since those are the only flag-writers),
-`BEQ` branches on *that* result, not
-the one the caller set up. This is the one real flag-clobber hazard in
-the ISA -- confirmed to be CALL-shaped specifically, not a general "any
-intervening instruction" hazard, now that `LOOP`/`SHIFT`/`XOR` are locked to
-not touch the flag (their rows in the Opcode table) and `WAIT`'s
-flag-write is a deliberate, documented tradeoff (its own row) rather
-than an oversight. **`LOAD`/`STORE`/`LOADX` do *not* actually fix this,
-or enable nested calls -- an earlier draft overclaimed both, caught by
-a later audit.** They let firmware save/restore R0-R3 (real GPR values)
-around a `CALL`, which is genuinely useful, but neither the flag nor
-the return-address register is a GPR, and nothing reads either of them
-*out* -- `CMP`/`TEST-bit`/`WAIT`/`ADD`/`SRX` only ever *write* the flag, `BRANCH`
-only *consumes* it, and `RET` is the only thing that ever reads the
-return-address register (by jumping to it, not by exposing its value).
-`STORE` has nothing to `STORE` in either case. Actually fixing this
-would need an indirect jump (fits the reg-reg format's 7 spare bits)
-*and* a way to read the flag or return-address register into a GPR --
-not added now, since no protocol identified so far actually needs
-nested calls (same "defer until a real protocol demands it" treatment
-already given to widening the return stack and to the CRC/LFSR
-peripheral).
+a flag-writer internally** (`CMP`/`CMPI`/`CMPLTI`/`TEST-bit`/`WAIT`/`ADD`/`ADDI`/
+`SUB`/`SRX`; every `WAIT` writes the flag, not just a timed one -- see
+its row). Concretely: `TEST-bit R0,7` / `CALL send_byte` / `BEQ
+was_one` -- if `send_byte` writes the flag anywhere, `BEQ` branches on
+*that* result, not the one the caller set up. This is the one real
+flag-clobber hazard in the ISA -- confirmed to be CALL-shaped
+specifically, not a general "any intervening instruction" hazard, now
+that `LOOP`/`SHIFT`/`XOR`/`AND`/`OR`/`MOV`/`ANDI`/`ORI`/`XORI` are
+locked to not touch the flag (their rows in the Opcode table) and
+`WAIT`'s flag-write is a deliberate, documented tradeoff (its own row)
+rather than an oversight. The flag cannot be read into a register or
+saved; a caller that needs it across a `CALL` branches on it first.
 
-**Both `CALL`/`RET` misuse hazards above are now diagnosable, not just
-documented.** One bit of internal state, `return-valid` -- set by
-`CALL` (a return address is now pending), cleared by `RET` (consumed),
-reset value 0 -- plus a second sticky debug flag, same class as the
-illegal-opcode flag (Undefined opcode behavior section): formal/
-debug-visibility only, not firmware-readable, cleared only on reset.
-Set when either:
-- `CALL` executes while `return-valid=1` -- the nested-call overwrite
-  hazard documented above.
-- `RET` executes while `return-valid=0` -- an orphan `RET` with no
-  pending address, which would otherwise silently jump to whatever the
-  return-address register happens to hold (its reset value, 0, if
-  nothing's ever called yet). Symmetric case, same tracking bit, added
-  alongside the reviewed finding rather than as a separate later fix --
-  near-zero marginal cost once `return-valid` exists for the first
-  condition.
+**Return-stack misuse is diagnosable, not just documented.** The stack
+counts its pending entries (0-4); a second sticky debug flag, same
+class as the illegal-opcode flag (Undefined opcode behavior section):
+formal/debug-visibility only, not firmware-readable, cleared only on
+reset. Set when either:
+- `CALL` executes with four return addresses already pending -- the
+  oldest is dropped (the count stays 4).
+- `RET` executes with none pending -- an orphan `RET`. It behaves as
+  any `RET` otherwise: it jumps to the top entry and shifts the entries
+  up, and the count stays 0. After balanced `CALL`/`RET` pairs that
+  never went deeper than 3, every entry is back to 0, so an orphan
+  `RET` jumps to word 0; entries only stay non-zero once the stack has
+  been 4 deep (the bottom entry keeps its value on every pop).
 
-Cost: one state bit, one sticky flag, two trivial comparisons -- same
-gate count as the illegal-opcode flag, catching a bug that can actually
-happen in real firmware rather than one that (per its own row) is
-"unreachable from any encoding path a real compiled program can
-produce."
+`JR` does not touch the return stack: a subroutine may `JR` around
+inside itself and still `RET` to its caller.
+
+Cost: 36 flops of stack (4 x 9 bits), a 3-bit count, one sticky flag.
 
 ### Reg+immediate format -- `opcode(5) | Rd(2) | imm(9)`
 
 For `LDI`, `DELAY`, `SET`, `WAIT`, `LOAD`, `STORE`, shift-amount,
-bit-test-index, and similar single-register+constant ops. The 9-bit
+bit-test-index, and similar single-register+constant ops. ISA v2's
+`ALUI`/`ALUI2`/`CMPI` (26-28) split `imm` as `sel(1) | imm8(8)`:
+`imm[8]` picks one of the opcode's two operations and `imm[7:0]` is the
+constant, in LDI's position. The 9-bit
 immediate covers 0-511 range values with room to spare (LDI's 8-bit
 load value occupies `imm(7:0)`, `imm(8)` unused). `DELAY`, `WAIT`, and
 `SET` are the exceptions -- all three repurpose their otherwise-unused
@@ -275,8 +266,13 @@ indexed data-memory read, address = `512 + Rs`, result to Rd), `XOR`
 (19) and `ADD` (20) -- all fit the existing `Rd`/`Rs` fields exactly, no
 encoding change needed. The low 7 bits are reserved and **ignored on
 decode**: any value executes exactly like 0 (firmware and the assembler
-write 0). Available for a future two-register op, e.g. a `STOREX` if a
-movable-address indexed write ever turns out to be needed.
+write 0).
+
+ISA v2's `RR` (25) is the same format with a **function field in
+`word[2:0]`**: 0 `AND`, 1 `OR`, 2 `SUB`, 3 `MOV`, 4 `STOREX`, 5 `JR`;
+6 and 7 are illegal (execute as `NOP` and set the illegal-opcode flag,
+like an unassigned opcode). `JR` also uses `word[3]` as its page bit.
+`word[6:4]`, and `word[3]` for the other functions, are ignored.
 
 ## Opcode table
 
@@ -284,7 +280,7 @@ movable-address indexed write ever turns out to be needed.
 |---|---|---|---|---|
 | `0` | NOP | 0-operand | locked | Deliberately 0 -- makes the all-zero 16-bit word (and any word with just the top 5 bits zero, since the low 11 bits are don't-care for a 0-operand op) a valid NOP encoding. Not a special case: a natural consequence of the assignment, consistent with "undefined opcode -> NOP" already being the safe default elsewhere. |
 | `1` | HALT | 0-operand | locked | Freezes the FSM -- stops fetching, no further state changes. All outputs (including `uio_oe`) hold their last-driven state -- except pins 0/1 while the serial engine is sending a packet, which it finishes (the engine is not part of the CPU; [serial_engine.md](serial_engine.md)); does **not** release pins or touch `HOST_STATUS`. Matters concretely since a mid-protocol `HALT` could leave e.g. SPI `CS` asserted or I2C `SCL` held low. Resumable only by external reset -- `HOST_GO` does not resume from `HALT`. |
-| `2` | RET | 0-operand | locked | jumps to return-addr register |
+| `2` | RET | 0-operand | locked | pops the return stack and jumps to the popped address (Branch format section) |
 | `3` | BRANCH (JMP/BEQ/BNE/CALL) | branch | locked | cond field selects behavior |
 | `4` | LDI | reg+imm | locked | load immediate -> Rd |
 | `5` | SET | reg+imm | locked | drive pin to a COMPILE-TIME constant: `imm` = pin_index(3) + value(1). `Rd(2)` repurposed as a **sticky per-pin drive-mode**: `00`=leave mode as-is (just drive `value` per whatever mode is currently configured), `01`=configure **push-pull** and drive `value` immediately (oe=1, out=value), `10`=configure **open-drain** and drive `value` immediately (value=1 -> release, oe=0, pulled high externally; value=0 -> drive low, oe=1, out=0), `11`=configure **input** (oe forced 0, `value` ignored). Reset: all 5 protocol pins (`uio[3:0]`, `uio[7]`) start in input mode -- same "safe by construction" default as everywhere else in this design (illegal-opcode->NOP, unwired `pin_index`->no-op); a `SET`/`OUTB` targeting an unconfigured pin is a harmless no-op, not undefined behavior. **On the fixed-role pins the mode field is ignored**: their direction is set by role ([architecture.md](architecture.md) Pin map), so `SET`/`OUTB` to `pin_index` 5 (HOST_STATUS) or 6 (HOST_ERROR) drives only the value, and to `pin_index` 4 (HOST_GO, always an input) has no effect. Fixes a real hole an adversarial review found: earlier drafts said direction was "fixed per-pin by the pinout, or derived from SET's value bit for open-drain pins" -- but the pin map makes every protocol pin serve *different* protocols with *different* drive requirements at different times (pin 0 is UART TX, push-pull, in one firmware and I2C SDA, open-drain, in another), and nothing distinguished which mode hardware should use. `OUTB` (see its row) reads this same sticky mode -- it has no mode field of its own. Needs an external pull-up on any protocol pin a firmware image configures open-drain -- updates `docs/info.md`'s "External hardware" section, previously "None". |
@@ -298,7 +294,7 @@ movable-address indexed write ever turns out to be needed.
 | `13` | INB | reg+imm | **locked** | set Rd[bit] = pin's current value, other bits of Rd untouched. `imm` = pin_index(3) + bit_select(1). Mirror of `OUTB` for the receive path. Validated by the 100-scenario audit -- **ordering with `SHIFT` is the opposite of `OUTB`'s**, see "Worked idioms"; this asymmetry, undocumented until now, caused the single most common bug across the whole audit (7/15 flagged scenarios made the identical mistake). |
 | `14` | LOAD | reg+imm | locked | read data memory into Rd. Address = `512 + imm` (imm(9) reaches the full 512-byte data region -- see "Data memory"). Added alongside `STORE`/`LOADX` to fix a real gap an adversarial design review found: no ALU, no `MOV`, and no data memory meant registers alone couldn't hold cross-subroutine or accumulator state, making the "longer programs, not more opcodes" philosophy (Overview) false for anything needing more live state than 4 registers -- a CRC accumulator being the sharpest example. |
 | `15` | STORE | reg+imm | locked | write Rd's value to data memory, address = `512 + imm`. Note: the `Rd` field holds the *source* register here, same field position as `LOAD`'s destination, just read instead of written. |
-| `16` | LOOP | addr+Rd | locked | decrement Rd, branch if nonzero. Rd is 8 bits and the decrement wraps: entered with Rd = 0, `LOOP` writes 255 and branches, so a loop body runs 256 times. **Does not touch the shared flag** -- the branch decision is internal to `LOOP` itself, no reason to also expose it through the flag `CMP`/`TEST-bit`/`BRANCH` share. Locked alongside `SHIFT`'s flag behavior above, for the same reason: keeps the set of flag-writers small and *named* (`CMP`, `TEST-bit`, `WAIT` and, since 2026-10-23, `ADD` -- see their rows -- not "any instruction"), so the "flag-clobber hazard is CALL-shaped/WAIT-shaped, not general-instruction-shaped" finding (Branch format section) stays true rather than becoming conditional. |
+| `16` | LOOP | addr+Rd | locked | decrement Rd, branch if nonzero. Rd is 8 bits and the decrement wraps: entered with Rd = 0, `LOOP` writes 255 and branches, so a loop body runs 256 times. **Does not touch the shared flag** -- the branch decision is internal to `LOOP` itself, no reason to also expose it through the flag `CMP`/`TEST-bit`/`BRANCH` share. Locked alongside `SHIFT`'s flag behavior above, for the same reason: keeps the set of flag-writers small and *named* (`CMP`, `TEST-bit`, `WAIT`, since 2026-10-23 `ADD`, since 2026-11-04 `SRX`, and since ISA v2 `SUB`, `ADDI`, `CMPI` and `CMPLTI` -- see their rows -- not "any instruction"), so the "flag-clobber hazard is CALL-shaped/WAIT-shaped, not general-instruction-shaped" finding (Branch format section) stays true rather than becoming conditional. |
 | `17` | CMP | reg-reg | locked (speculative) | Equality only: sets the shared flag to `(Rd==Rs)`. Same physical flag as `TEST-bit` -- one flag register, last write wins, not separate state per opcode. Not used by any baseline UART/SPI/I2C master-mode path found so far (`LOOP` covers counters, `TEST-bit`+branch covers the I2C ACK check) -- kept for future protocols (JTAG state compare, CAN ID filter), not pulling weight yet on baseline. |
 | `18` | LOADX | reg-reg | locked | read data memory into Rd, address = `512 + Rs` (register-indexed -- Rs's full 8-bit range reaches the first 256 bytes of the data region). What makes lookup by a runtime-computed index possible at all -- `LOAD`/`STORE`'s `imm` is compile-time-only, can't be indexed by a runtime value. Solves table *storage*, not table *computation*: a CRC table still needs an `XOR` to compute the index in the first place, which `XOR` (opcode 19) now provides -- see Register file's CRC note. An earlier draft of this row called CRC tables "actually usable" via `LOADX` alone; corrected. |
 | `19` | XOR | reg-reg | locked | `Rd <= Rd ^ Rs`. **Does not touch the shared flag** (like `LOOP`/`SHIFT`), so a flag tested before an `XOR` survives it -- the shape a bitwise CRC loop needs (`TEST-bit` the bit, `XOR` the polynomial in, branch on the earlier test). `XOR Rd,Rd` clears Rd. Added 2026-10-23 (Register file). |
@@ -307,15 +303,21 @@ movable-address indexed write ever turns out to be needed.
 | `22` | STX | reg+imm | locked | queue Rd for transmission by the serial engine, LSB first. **Blocks** (like `WAIT`, holding EXECUTE) while the engine's one-byte waiting slot is full; a byte queued with the engine idle starts a packet. `imm` unused. Added 2026-11-04. |
 | `23` | SRX | reg+imm | locked | **block** until the serial engine has a received byte (Rd <= byte, **flag = 0**), signals the end of a packet (Rd unchanged, flag = 1, the end is consumed) or the timeout expires (Rd unchanged, flag = 1). Timeout = `imm[6:0] << (imm[8:7] * 5)` cycles, mantissa 0 = unbounded (`WAIT`'s rule), same countdown counter as `DELAY`/`WAIT`. A fifth flag-writer. Added 2026-11-04. |
 | `24` | SRD | reg+imm | locked | Rd <= serial engine status (k = `imm[3:0]` = 0) or CRC bits 7:0 / 15:8 (k = 1 / 2); other k read 0. Flag untouched. Added 2026-11-04. |
-| `25-31` | *reserved* | -- | -- | Unassigned. Executes as `NOP` + sets the illegal-opcode flag if ever fetched (Undefined opcode behavior, above) -- same "safe by construction" treatment as every other unimplemented encoding in this design. (21-24 were reserved too until the serial engine took them, 2026-11-04.) |
+| `25` | RR | reg-reg | locked | Function `word[2:0]` (Reg-reg format): **`AND`** `Rd <= Rd & Rs`; **`OR`** `Rd <= Rd \| Rs`; **`SUB`** `Rd <= (Rd - Rs) mod 256`, **flag = borrow** (1 iff Rs > Rd, unsigned -- so `SUB`/`BEQ` is "branch if less than"); **`MOV`** `Rd <= Rs`; **`STOREX`** writes Rd to data memory at `512 + Rs` (the indexed counterpart of `STORE`, reaching the same 256 bytes `LOADX` reads); **`JR`** jumps to word `word[3]*256 + Rs` (jump tables, computed state machines; `word[3]` = 1 reaches words 256-511); it writes no register and leaves the return stack alone. Only `SUB` touches the flag. Functions 6 and 7: `NOP` + illegal-opcode flag. Added 2026-12 (ISA v2). |
+| `26` | ALUI | reg+imm | locked | `imm[8]` = 0: **`ANDI`** `Rd <= Rd & imm8`; 1: **`ORI`** `Rd <= Rd \| imm8`. `imm8` = `imm[7:0]`. Flag untouched. Added 2026-12. |
+| `27` | ALUI2 | reg+imm | locked | `imm[8]` = 0: **`XORI`** `Rd <= Rd ^ imm8`, flag untouched; 1: **`ADDI`** `Rd <= (Rd + imm8) mod 256`, **flag = carry out** (as `ADD`). Added 2026-12. |
+| `28` | CMPI | reg+imm | locked | Rd unchanged. `imm[8]` = 0: **`CMPI`** flag = (Rd == imm8); 1: **`CMPLTI`** flag = (Rd < imm8), unsigned. Added 2026-12. |
+| `29-31` | *reserved* | -- | -- | Unassigned. Executes as `NOP` + sets the illegal-opcode flag if ever fetched (Undefined opcode behavior, above) -- same "safe by construction" treatment as every other unimplemented encoding in this design. (21-28 were reserved too until the serial engine took 21-24, 2026-11-04, and ISA v2 took 25-28, 2026-12.) |
 
-**25 opcodes total** (16 validated by the 100-scenario audit, above,
+**29 opcodes total** (16 validated by the 100-scenario audit, above,
 plus `LOAD`/`STORE`/`LOADX` added by a later adversarial design review,
 plus `XOR`/`ADD` added 2026-10-23, plus the serial engine's
-`SCFG`/`STX`/`SRX`/`SRD` added 2026-11-04) -- inside the 32-slot 5-bit
-opcode space, 7 slots spare. Numeric values assigned by format grouping for
+`SCFG`/`STX`/`SRX`/`SRD` added 2026-11-04, plus ISA v2's
+`RR`/`ALUI`/`ALUI2`/`CMPI` added 2026-12) -- inside the 32-slot 5-bit
+opcode space, 3 slots spare. Numeric values assigned by format grouping for
 readability (`0-2` 0-operand, `3` branch, `4-15` reg+imm, `16` addr+Rd,
-`17-20` reg-reg, `21-24` the serial engine's reg+imm) --
+`17-20` reg-reg, `21-24` the serial engine's reg+imm, `25` reg-reg,
+`26-28` reg+imm) --
 hardware cost is identical for any assignment, a 5-bit decoder doesn't
 care about grouping, this is purely for a human reading the table.
 
@@ -330,6 +332,27 @@ and haven't been re-run through it (they're data-memory
 infrastructure, not protocol-bit-banging primitives the audit's
 scenario generator targets) -- see "Data memory" for what motivated
 them.
+
+## ISA v2
+
+Added 2026-12, after the firmware for USB, CAN at 500 kbit/s and the
+I2C target showed where four registers ran short: every mask, constant
+compare and table write cost an `LDI` into a scratch register, a
+`LOAD`/`STORE` round trip or a branch chain, and subroutines could not
+nest. v2 is four opcodes (25-28) and a deeper return stack; nothing
+existing changed encoding or meaning, so every v1 program runs
+unchanged -- except one that nested `CALL`s on purpose and relied on
+the overwrite, which v1 already flagged as misuse.
+
+| Need | v1 | v2 |
+|---|---|---|
+| mask / set bits of a register | `LDI` a scratch register, then a `TEST`/branch chain per bit (no `AND`/`OR`) | `ANDI`/`ORI` (or `AND`/`OR`) |
+| compare with a constant | `LDI` scratch + `CMP` | `CMPI`, `CMPLTI` |
+| less-than between registers | none | `SUB` (flag = borrow) |
+| copy a register | `XOR Rd,Rd` + `ADD Rd,Rs` | `MOV` |
+| write a table / FIFO by index | `STORE` (fixed address only) | `STOREX` |
+| dispatch on a computed value | branch chain | `JR` jump table |
+| nested subroutines | one level | four levels |
 
 ## Data memory
 
@@ -363,12 +386,10 @@ map), bytes 512-1023 are data, reached via `LOAD`/`STORE`/`LOADX`.
   indexed lookup* (and, since `XOR` was added, the computation too --
   see Register file's CRC note), spill space
   for values that don't fit in 4 live registers, and saving/restoring
-  R0-R3 around a `CALL`. **Does not enable a software stack for the
-  flag or the return address, or nested subroutine calls** -- an
-  earlier draft claimed it did; corrected, see the Branch format
-  section's `CALL` notes for why (neither the flag nor the
-  return-address register can be read into a GPR with the opcodes that
-  exist today).
+  R0-R3 around a `CALL`. Nested calls use the hardware return stack
+  (Branch format section), not memory; the flag still cannot be saved.
+- `STOREX` (ISA v2) writes the same 256 bytes `LOADX` reads, by
+  register index: tables built at run time, FIFOs and ring buffers.
 
 ## Worked idioms
 

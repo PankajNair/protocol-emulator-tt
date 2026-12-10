@@ -9,7 +9,7 @@ stays firmware. It is generic: its settings cover USB low-speed, CAN-style
 stuffing and CRCs, or any NRZ/NRZI line with a fixed bit time.
 
 Four opcodes from the reserved range drive it: `SCFG`, `STX`, `SRX`,
-`SRD` (21-24; 25-31 stay reserved).
+`SRD` (21-24).
 
 ## Pins
 

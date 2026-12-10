@@ -36,6 +36,20 @@ OP_SCFG = 21
 OP_STX = 22
 OP_SRX = 23
 OP_SRD = 24
+OP_RR = 25
+OP_ALUI = 26
+OP_ALUI2 = 27
+OP_CMPI = 28
+
+# RR function codes, word[2:0]; 6 and 7 are illegal.
+RR_AND = 0
+RR_OR = 1
+RR_SUB = 2
+RR_MOV = 3
+RR_STOREX = 4
+RR_JR = 5
+
+RET_DEPTH = 4
 
 COND_JMP = 0b00
 COND_BEQ = 0b01
@@ -206,7 +220,70 @@ def srd(rd: int, k: int) -> int:
     return _word(OP_SRD, ((rd & 0x3) << 9) | (k & 0xF))
 
 
-def assemble(entries: list) -> list[int]:
+# ISA v2 (docs/isa.md): RR = reg-reg with a function field in word[2:0];
+# ALUI/ALUI2/CMPI = reg+imm, imm[8] picks one of two operations.
+def _rr(rd: int, rs: int, fn: int, page: int = 0) -> int:
+    rest = ((rd & 0x3) << 9) | ((rs & 0x3) << 7) | ((page & 1) << 3) | (fn & 0x7)
+    return _word(OP_RR, rest)
+
+
+def and_(rd: int, rs: int) -> int:
+    return _rr(rd, rs, RR_AND)
+
+
+def or_(rd: int, rs: int) -> int:
+    return _rr(rd, rs, RR_OR)
+
+
+def sub(rd: int, rs: int) -> int:
+    return _rr(rd, rs, RR_SUB)
+
+
+def mov(rd: int, rs: int) -> int:
+    return _rr(rd, rs, RR_MOV)
+
+
+def storex(rd: int, rs: int) -> int:
+    """data[Rs] <= Rd (byte 512 + Rs)."""
+    return _rr(rd, rs, RR_STOREX)
+
+
+def jr(rs: int, page: int = 0) -> int:
+    """PC <= page*256 + Rs."""
+    return _rr(0, rs, RR_JR, page)
+
+
+def _ri(op: int, rd: int, sel: int, imm8: int) -> int:
+    return _word(op, ((rd & 0x3) << 9) | ((sel & 1) << 8) | (imm8 & 0xFF))
+
+
+def andi(rd: int, imm8: int) -> int:
+    return _ri(OP_ALUI, rd, 0, imm8)
+
+
+def ori(rd: int, imm8: int) -> int:
+    return _ri(OP_ALUI, rd, 1, imm8)
+
+
+def xori(rd: int, imm8: int) -> int:
+    return _ri(OP_ALUI2, rd, 0, imm8)
+
+
+def addi(rd: int, imm8: int) -> int:
+    return _ri(OP_ALUI2, rd, 1, imm8)
+
+
+def cmpi(rd: int, imm8: int) -> int:
+    """flag = (Rd == imm8)."""
+    return _ri(OP_CMPI, rd, 0, imm8)
+
+
+def cmplti(rd: int, imm8: int) -> int:
+    """flag = (Rd < imm8), unsigned."""
+    return _ri(OP_CMPI, rd, 1, imm8)
+
+
+def assemble(entries: list, origin: int = 0) -> list[int]:
     """entries: list of (label_or_None, word_or_callable). Each entry is
     exactly one instruction (no pseudo-ops), so an entry's list index is
     its word address -- two-pass: pass 1 records label->address, pass 2
@@ -222,7 +299,7 @@ def assemble(entries: list) -> list[int]:
         if label is not None:
             if label in labels:
                 raise ValueError(f"duplicate label {label!r}")
-            labels[label] = i
+            labels[label] = origin + i
     return [w(labels) if callable(w) else w for _label, w in entries]
 
 

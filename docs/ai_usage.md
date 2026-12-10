@@ -48,7 +48,7 @@ that doesn't depend on the AI's own judgement.
   - a blind census of 1017 machine-generated mutants: all 952 that
     change behaviour are caught, and the 61 survivors are proven
     equivalent to the original.
-- **Independence.** The 107-test spec-conformance suite was written by an
+- **Independence.** The 132-test spec-conformance suite was written by an
   agent that could read only the documentation and the testbench, never
   the RTL; a script audits its transcript for any file access outside
   that tree. It found five places where the docs were ambiguous or

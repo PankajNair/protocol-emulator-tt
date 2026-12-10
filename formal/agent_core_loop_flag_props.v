@@ -8,13 +8,21 @@
 // shared flag"; CMP (17) flag = (Rd==Rs); TEST-bit (11) flag = Rd[bit];
 // WAIT (10) writes flag on exit, 0 if the pin condition was met, 1 on
 // timeout (condition-met wins on the expiry cycle); ADD (20) flag = carry
-// out of Rd + Rs; XOR (19) "flag untouched". Branch format section: the
-// flag-writers are CMP, TEST-bit, WAIT, ADD and SRX and nothing else. (ADD and
-// XOR added 2026-10-23 with the ISA change.)
+// out of Rd + Rs; XOR (19) "flag untouched". ISA v2 (2026-12): RR (25)
+// fn word[2:0] = 2 SUB sets flag = borrow (Rs > Rd unsigned), the other
+// RR functions (AND/OR/MOV/STOREX/JR, illegal 6/7) don't touch it; ALUI
+// (26) ANDI/ORI don't; ALUI2 (27) imm[8]=0 XORI doesn't, imm[8]=1 ADDI
+// sets flag = carry out of Rd + imm8; CMPI (28) imm[8]=0 flag =
+// (Rd == imm8), imm[8]=1 CMPLTI flag = (Rd < imm8) unsigned. Branch
+// format section: the flag-writers are CMP, CMPI, TEST-bit, WAIT, ADD,
+// ADDI, SUB and SRX and nothing else. (ADD and XOR added 2026-10-23,
+// SRX 2026-11-04, SUB/ADDI/CMPI 2026-12.)
 // Formats (word = {high byte, low byte}, opcode = word[15:11]):
 //   LOOP     opcode | addr(9)=word[10:2] | Rd(2)=word[1:0]
 //   CMP      opcode | Rd=word[10:9] | Rs=word[8:7] | reserved
 //   TEST-bit opcode | Rd=word[10:9] | imm; bit_index = word[2:0]
+//   RR       opcode | Rd=word[10:9] | Rs=word[8:7] | fn=word[2:0]
+//   ALUI2/CMPI opcode | Rd=word[10:9] | sel=word[8] | imm8=word[7:0]
 //   WAIT     opcode | exp=word[10:9] | pin(3)=word[8:6] | level=word[5] | mant
 //
 // Toolchain constraint: plain immediate assertions inside
@@ -87,6 +95,10 @@ module core_loop_flag_props (
   localparam OP_XOR     = 5'd19;
   localparam OP_ADD     = 5'd20;
   localparam OP_SRX     = 5'd23;
+  localparam OP_RR      = 5'd25;
+  localparam OP_ALUI    = 5'd26;
+  localparam OP_ALUI2   = 5'd27;
+  localparam OP_CMPI    = 5'd28;
 
   // ======================================================================
   // Environment: genuine reset at step 0 (async reset). Free after.
@@ -111,12 +123,20 @@ module core_loop_flag_props (
   wire [1:0]  g_rd     = g_word[10:9];    // CMP / TEST-bit Rd
   wire [1:0]  g_rs     = g_word[8:7];     // CMP Rs
   wire [2:0]  g_bit    = g_word[2:0];     // TEST-bit index
+  wire [2:0]  g_fn     = g_word[2:0];     // RR function
+  wire        g_sel    = g_word[8];       // ALUI2/CMPI imm[8]
+  wire [7:0]  g_imm8   = g_word[7:0];
 
   wire [4:0]  cur_op   = entering ? g_op : cur_op_r;
   wire        cur_lvl  = entering ? g_lo[5] : cur_lvl_r;
   wire        in_exec  = rst_n && (state == S_EXECUTE);
+  // RR/ALUI2/CMPI are single-cycle: their writer status is decided on the
+  // entering cycle from the fields in mem_rdata.
   wire        is_writer = (cur_op == OP_CMP) || (cur_op == OP_TESTBIT) || (cur_op == OP_WAIT) ||
-                          (cur_op == OP_ADD) || (cur_op == OP_SRX);
+                          (cur_op == OP_ADD) || (cur_op == OP_SRX) ||
+                          (entering && g_op == OP_RR && g_fn == 3'd2) ||
+                          (entering && g_op == OP_ALUI2 && g_sel) ||
+                          (entering && g_op == OP_CMPI);
 
   // ----------------------------------------------------------------------
   // Ghost regfile, built from the regfile's write port (reset 0).
@@ -132,6 +152,13 @@ module core_loop_flag_props (
   wire       c_add    = entering && (g_op == OP_ADD);
   wire       c_xor    = entering && (g_op == OP_XOR);
   wire [8:0] add_full = {1'b0, g_rf[g_rd]} + {1'b0, g_rf[g_rs]};
+  wire       c_rr     = entering && (g_op == OP_RR);
+  wire       c_sub    = c_rr && (g_fn == 3'd2);
+  wire       c_alui   = entering && (g_op == OP_ALUI);
+  wire       c_alui2  = entering && (g_op == OP_ALUI2);
+  wire       c_addi   = c_alui2 && g_sel;
+  wire       c_cmpi   = entering && (g_op == OP_CMPI);
+  wire [8:0] addi_full = {1'b0, g_rf[g_rd]} + {1'b0, g_imm8};
 
   // Previous-cycle snapshots.
   reg       p_flag, p_exec, p_writer, p_loop, p_cmp, p_test, p_shift, p_wait, p_lvl, p_pin;
@@ -143,6 +170,12 @@ module core_loop_flag_props (
   reg       p_add, p_xor;
   reg       p_carry;      // expected flag after an ADD commit (carry out)
   reg       p_cmp_same;   // CMP had Rd == Rs (field-wise)
+  reg       p_rr, p_alui, p_alui2, p_sub, p_addi, p_cmpi, p_sel;
+  reg [2:0] p_fn;
+  reg       p_borrow;     // expected flag after SUB: Rs > Rd unsigned
+  reg       p_icarry;     // expected flag after ADDI: carry out of Rd + imm8
+  reg       p_cmpi_flag;  // expected flag after CMPI/CMPLTI
+  reg       p_cmpi_alt;   // the other CMPI variant's value (cover only)
 
   integer i;
   always @(posedge clk or negedge rst_n) begin
@@ -175,6 +208,18 @@ module core_loop_flag_props (
       p_xor      <= 1'b0;
       p_carry    <= 1'b0;
       p_cmp_same <= 1'b0;
+      p_rr       <= 1'b0;
+      p_alui     <= 1'b0;
+      p_alui2    <= 1'b0;
+      p_sub      <= 1'b0;
+      p_addi     <= 1'b0;
+      p_cmpi     <= 1'b0;
+      p_sel      <= 1'b0;
+      p_fn       <= 3'd0;
+      p_borrow   <= 1'b0;
+      p_icarry   <= 1'b0;
+      p_cmpi_flag <= 1'b0;
+      p_cmpi_alt <= 1'b0;
     end else begin
       p_valid <= 1'b1;
       p_state <= state;
@@ -206,6 +251,18 @@ module core_loop_flag_props (
       p_add      <= c_add;
       p_xor      <= c_xor;
       p_carry    <= add_full[8];
+      p_rr       <= c_rr;
+      p_alui     <= c_alui;
+      p_alui2    <= c_alui2;
+      p_sub      <= c_sub;
+      p_addi     <= c_addi;
+      p_cmpi     <= c_cmpi;
+      p_sel      <= g_sel;
+      p_fn       <= g_fn;
+      p_borrow   <= (g_rf[g_rs] > g_rf[g_rd]);
+      p_icarry   <= addi_full[8];
+      p_cmpi_flag <= g_sel ? (g_rf[g_rd] < g_imm8) : (g_rf[g_rd] == g_imm8);
+      p_cmpi_alt  <= g_sel ? (g_rf[g_rd] == g_imm8) : (g_rf[g_rd] < g_imm8);
     end
   end
 
@@ -224,8 +281,10 @@ module core_loop_flag_props (
 
   // ======================================================================
   // Property 1 -- frame: the flag can only change on the cycle after an
-  // EXECUTE cycle of CMP / TEST-bit / WAIT. Every other commit (LOOP,
-  // SHIFT, BRANCH, reserved, ...) and every non-EXECUTE cycle holds it.
+  // EXECUTE cycle of a named writer (CMP, CMPI/CMPLTI, TEST-bit, WAIT,
+  // ADD, ADDI, SUB, SRX). Every other commit (LOOP, SHIFT, BRANCH, XOR,
+  // RR AND/OR/MOV/STOREX/JR/6/7, ANDI/ORI, XORI, reserved, ...) and
+  // every non-EXECUTE cycle holds it.
   // ======================================================================
   always @(posedge clk) begin
     if (chk && !p_writer) begin
@@ -238,6 +297,17 @@ module core_loop_flag_props (
       cover (p_exec && p_op == 5'd22     &&  p_flag);   // STX
       cover (p_xor  &&  p_flag);
       cover (p_xor  && !p_flag);
+      cover (p_exec && p_op >= 5'd29     &&  p_flag);
+      cover (p_rr && p_fn == 3'd0 &&  p_flag);   // AND
+      cover (p_rr && p_fn == 3'd1 && !p_flag);   // OR
+      cover (p_rr && p_fn == 3'd3 &&  p_flag);   // MOV
+      cover (p_rr && p_fn == 3'd4 &&  p_flag);   // STOREX
+      cover (p_rr && p_fn == 3'd5 &&  p_flag);   // JR
+      cover (p_rr && p_fn[2:1] == 2'b11 && p_flag);  // illegal fn 6/7
+      cover (p_alui  && !p_sel &&  p_flag);      // ANDI
+      cover (p_alui  &&  p_sel &&  p_flag);      // ORI
+      cover (p_alui2 && !p_sel &&  p_flag);      // XORI
+      cover (p_alui2 && !p_sel && !p_flag);
       assert (flag == p_flag);
     end
   end
@@ -307,6 +377,27 @@ module core_loop_flag_props (
       cover ( p_avail &&  p_flag);
       cover (!p_avail && !p_flag);
       assert (flag == !p_avail);
+    end
+    // SUB (RR fn 2): flag = borrow, 1 iff Rs > Rd unsigned
+    if (chk && p_sub) begin
+      cover ( p_borrow && !p_flag);
+      cover (!p_borrow &&  p_flag);
+      assert (flag == p_borrow);
+    end
+    // ADDI (ALUI2 imm[8]=1): flag = carry out of Rd + imm8
+    if (chk && p_addi) begin
+      cover ( p_icarry && !p_flag);
+      cover (!p_icarry &&  p_flag);
+      assert (flag == p_icarry);
+    end
+    // CMPI (imm[8]=0): flag = (Rd == imm8); CMPLTI (imm[8]=1): flag =
+    // (Rd < imm8) unsigned. Covers where the two variants disagree.
+    if (chk && p_cmpi) begin
+      cover (!p_sel &&  p_cmpi_flag && !p_flag);
+      cover (!p_sel && !p_cmpi_flag &&  p_cmpi_alt &&  p_flag);
+      cover ( p_sel &&  p_cmpi_flag && !p_flag);
+      cover ( p_sel && !p_cmpi_flag &&  p_cmpi_alt &&  p_flag);
+      assert (flag == p_cmpi_flag);
     end
     if (chk && p_wait && state == S_FETCH_LO) begin
       cover (p_pin == p_lvl &&  p_flag);

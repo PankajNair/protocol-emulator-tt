@@ -133,6 +133,15 @@ DEBUG_PORTS = {
         "boot_addr":            ("logic [9:0]", None),
         "boot_full":            ("logic", None),
         "load_ack":             ("logic", None),
+        # Added for ISA v2 (4-entry return stack): the entries below the
+        # top (retaddr) and the pending count. Asserted equal to the
+        # checker's ghost stack only (agent_core_call_ret_misuse_props.v,
+        # agent_core_illegal_opcode_props.v), never used to identify a
+        # commit or predict a value.
+        "ret_stk1":             ("logic [8:0]", None),
+        "ret_stk2":             ("logic [8:0]", None),
+        "ret_stk3":             ("logic [8:0]", None),
+        "ret_depth":            ("logic [2:0]", None),
     },
     # Added for agent_cycle_counter_timing_props.v's induction-
     # strengthening invariants (ghost model <-> real count), assert-only.

@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Pankaj Nair
 # SPDX-License-Identifier: Apache-2.0
-"""STIM_PROFILE=illegal_mix -- reserved opcodes 25-31 sprinkled into
+"""STIM_PROFILE=illegal_mix -- reserved encodings (opcodes 29-31, and
+RR functions 6/7 since ISA v2; 25-31 before it) sprinkled into
 otherwise-normal programs (test/stim/AGENT_CONTRACT.md requested
 profile #3).
 
@@ -13,13 +14,13 @@ debug_flag_bins.illegal_op are EXPECTED_OPEN.
 Real-world condition modelled: a corrupted firmware image -- a bit-rot
 or bad-flash word, a garbled boot-stream byte, or execution running
 into data. Such words don't have tidy operands, so every reserved word
-gets a uniformly random opcode in 25..31 AND uniformly random 11
-operand bits. That matters beyond realism: the RTL decodes operand
+gets a reserved opcode (29..31) with uniformly random 11 operand bits,
+or an RR word with function 6 or 7 and random other bits. That matters beyond realism: the RTL decodes operand
 fields combinationally regardless of opcode, so a reserved word whose
 rd/pin/imm bits look like a real instruction's is exactly where a
 leaked side effect (a register/pin/flag/timer write gated on the wrong
 opcode bits) would hide. The golden model predicts NOP + flag for all
-of 25..31 (reference_model_scope), so any such leak is a mismatch.
+of them (reference_model_scope), so any such leak is a mismatch.
 
 How: call random_gen.generate_program() UNCHANGED, then overwrite a
 small number of its existing LEAF words IN PLACE (same approach as
@@ -28,6 +29,7 @@ LOOP / CALL target and the trailing HALT are byte-identical to the
 default program, so termination-by-construction is untouched. Words
 that are NEVER eligible for replacement:
   - BRANCH (JMP/BEQ/BNE/CALL), LOOP, RET, HALT;
+  - the LDI immediately before each JR, which sets its forward target;
   - the LDI immediately before each LOOP body that seeds that LOOP's
     counter register (replacing it would leave the counter at whatever
     the program last wrote -- possibly 0 or 255 -- no longer a
@@ -61,7 +63,7 @@ import random
 import isa_asm as asm
 import random_gen
 
-RESERVED_OPCODES = range(25, 32)
+RESERVED_OPCODES = range(29, 32)
 EXTRA_MAX = 3
 MAX_FRACTION = 0.12  # of eligible leaf words
 
@@ -71,6 +73,8 @@ def _op(w: int) -> int:
 
 
 def reserved_word(rng: random.Random) -> int:
+    if rng.random() < 0.25:  # RR with an illegal function code
+        return (asm.OP_RR << 11) | (rng.getrandbits(8) << 3) | rng.choice((6, 7))
     return (rng.choice(RESERVED_OPCODES) << 11) | rng.getrandbits(11)
 
 
@@ -84,6 +88,8 @@ def classify(words: list[int]) -> dict[str, list[int]]:
             tgt = (w >> 2) & 0x1FF
             protected.add(tgt - 1)  # counter-seeding LDI of this LOOP
             loop_body.update(range(tgt, pc))
+        if _op(w) == asm.OP_RR:
+            protected.add(pc - 1)  # the LDI that sets this JR's target
     structural = (asm.OP_BRANCH, asm.OP_LOOP, asm.OP_RET, asm.OP_HALT)
     regions = {"main": [], "loop": [], "sub": []}
     for pc, w in enumerate(words):

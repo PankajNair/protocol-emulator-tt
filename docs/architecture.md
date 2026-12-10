@@ -241,8 +241,8 @@ writing it.)
 
 ### Reset values
 
-PC=0, R0-R3=0, compare/test flag=0, return-address register=0,
-`return-valid`=0, illegal-opcode flag=0, `CALL`/`RET` misuse flag=0
+PC=0, R0-R3=0, compare/test flag=0, return stack entries=0 and none
+pending, illegal-opcode flag=0, `CALL`/`RET` misuse flag=0
 (the latter two are sticky debug flags -- see [isa.md](isa.md)'s
 Undefined opcode behavior and Branch format sections -- cleared only on
 reset, same as everything else here). **All 5 protocol pins' drive-mode
@@ -341,7 +341,8 @@ than left for an RTL author to either correctly infer or -- more likely
 `STORE` has no such trailing: a synchronous SRAM write completes in the
 cycle it's issued (no return trip the way a read has one), so `STORE`
 writes cleanly within its own `EXECUTE` -- `LOAD` and `STORE` are not
-timing-symmetric, worth not assuming they are.
+timing-symmetric, worth not assuming they are. `STOREX` (ISA v2) is
+`STORE` with the address taken from `Rs`, same single-cycle write.
 
 This also locks something [isa.md](isa.md) left implicit: the branch/
 loop/call `addr(9)` field is a **word index**, not a byte address --

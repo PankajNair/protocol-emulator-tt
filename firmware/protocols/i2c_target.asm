@@ -75,7 +75,7 @@ wnext:  CALL ack
         BEQ  start
         TEST R3, 1                ; R3 = 2: STOP
         BEQ  idle
-        LOAD R1, PTR              ; REG[PTR] = R0 (no indexed STORE)
+        LOAD R1, PTR              ; REG[PTR] = R0 (v1 idiom; v2 has STOREX)
         LDI  R2, 0
         CMP  R1, R2
         BNE  w1

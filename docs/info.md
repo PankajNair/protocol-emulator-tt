@@ -13,8 +13,8 @@ A programmable protocol emulator: a small, cycle-exact sequencer CPU
 that bit-bangs serial protocols from firmware, rather than fixed UART,
 SPI or I2C blocks. A new protocol is a new program, not new silicon.
 
-- **Core.** 16-bit instructions, four 8-bit registers, 25 opcodes, one
-  flag. Every instruction takes 3 cycles plus its own wait time, so
+- **Core.** 16-bit instructions, four 8-bit registers, 29 opcodes, one
+  flag, a 4-deep return stack. Every instruction takes 3 cycles plus its own wait time, so
   pin timing is exactly predictable from the program. Full ISA:
   [isa.md](isa.md); microarchitecture: [architecture.md](architecture.md).
 - **Pin-oriented instructions.** `SET` drives a pin and sets its drive

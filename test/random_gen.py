@@ -3,8 +3,9 @@
 """Random program generator for the protocol-emulator sequencer ISA,
 for differential testing against golden_model.py (test_random.py).
 
-Scope matches golden_model.py exactly -- all 19 opcodes are now
-generated. WAIT/IN/INB are scoped down from their full ISA range,
+Scope matches golden_model.py exactly -- every opcode but the serial
+engine's four, ISA v2's included (RR's AND/OR/SUB/MOV/STOREX/JR,
+ANDI/ORI/XORI/ADDI, CMPI/CMPLTI). WAIT/IN/INB are scoped down from their full ISA range,
 matching io_stimulus.py's own scoping (see its header for the full
 reasoning):
   - WAIT/INB's `pin_index` is drawn only from the 5 protocol pins
@@ -28,13 +29,15 @@ golden-model bug, or a bug in this file), never an expected timeout:
   - LOOP is only ever emitted as the fixed pattern LDI Rk,C (C=1-8) +
     a small leaf-only body + LOOP body_start,Rk -- guarantees exactly
     C iterations, never open-ended.
-  - CALL always targets the one shared, leaf-only subroutine appended
-    after the main body, which only ever ends in RET -- a second CALL
-    can never fire while the first is still pending (return_valid
-    can't already be set when the only place that sets it, the single
-    CALL site currently executing, hasn't itself resolved yet), so the
-    nested-call hazard (docs/isa.md Branch format section) is
-    structurally unreachable here, not just avoided by low probability.
+  - JR is only ever emitted as LDI Rk,target + JR Rk with a strictly
+    forward target in words 0-255, the same rule as JMP.
+  - CALL always targets sub_1, the first of a chain of 1-4 subroutines
+    appended after the main body: sub_k may CALL sub_k+1 once, and
+    each ends in RET. Nesting is therefore at most 4 deep -- the
+    return stack's depth (docs/isa.md Branch format) -- so every RET
+    returns where it should. A fifth nested CALL drops the oldest
+    return address and can loop forever, so it is covered by test.py's
+    directed tests instead.
   - Program always ends with a literal HALT.
   - Coverage-closure bursts (test/seq/cov_closure_*.py, CLOSURE_BURSTS)
     are emitted only as whole top-level blocks. Each carries its own
@@ -97,13 +100,15 @@ PROTOCOL_PIN_INDICES = (0, 1, 2, 3, 7)
 _LEAF_OP_POOL = (
     ["LDI"] * 3 + ["OUT"] * 2
     + ["SET", "OUTB", "SHIFT", "DELAY", "TESTBIT", "CMP", "LOAD", "STORE", "LOADX", "NOP",
-       "WAIT", "IN", "INB", "XOR", "ADD"]
+       "WAIT", "IN", "INB", "XOR", "ADD",
+       "AND", "OR", "SUB", "MOV", "STOREX", "ANDI", "ORI", "XORI", "ADDI", "CMPI", "CMPLTI"]
 )
 
 _BLOCK_LEAF = "leaf"
 _BLOCK_BRANCH = "branch"
 _BLOCK_LOOP = "loop"
 _BLOCK_CALL = "call"
+_BLOCK_JR = "jr"
 _BLOCK_CLOSURE = "closure"
 
 
@@ -124,7 +129,8 @@ def _gen_leaf_word(
     forbid_write_reg: int | None = None,
 ) -> int:
     """`forbid_write_reg`, when given, excludes that register from every
-    register-WRITING opcode's destination (LDI/SHIFT/LOAD/LOADX/IN/INB/XOR/ADD)
+    register-WRITING opcode's destination (LDI/SHIFT/LOAD/LOADX/IN/INB/XOR/ADD,
+    and v2's AND/OR/SUB/MOV/ANDI/ORI/XORI/ADDI)
     -- used only when generating a LOOP body, to protect the loop's own
     counter register from being clobbered mid-loop. Found the hard way:
     an earlier version had no such protection, and SHIFT (or LDI/LOAD/
@@ -171,6 +177,20 @@ def _gen_leaf_word(
         return asm.xor_(_reg(rng, forbid_write_reg), rng.randint(0, 3))
     if op == "ADD":
         return asm.add(_reg(rng, forbid_write_reg), rng.randint(0, 3))
+    if op in ("AND", "OR", "SUB", "MOV"):
+        enc = {"AND": asm.and_, "OR": asm.or_, "SUB": asm.sub, "MOV": asm.mov}[op]
+        return enc(_reg(rng, forbid_write_reg), rng.randint(0, 3))
+    if op == "STOREX":
+        return asm.storex(rng.randint(0, 3), rng.randint(0, 3))
+    if op in ("ANDI", "ORI", "XORI", "ADDI"):
+        enc = {"ANDI": asm.andi, "ORI": asm.ori, "XORI": asm.xori, "ADDI": asm.addi}[op]
+        return enc(_reg(rng, forbid_write_reg), rng.randint(0, 255))
+    if op in ("CMPI", "CMPLTI"):
+        # Half the constants are values registers commonly hold (reset 0,
+        # an increment's 1, the sign and all-ones boundaries), so the
+        # equal and boundary outcomes are reached, not just 1 in 256.
+        k = rng.choice((0, 1, 0x80, 0xFF)) if rng.random() < 0.5 else rng.randint(0, 255)
+        return (asm.cmpi if op == "CMPI" else asm.cmplti)(rng.randint(0, 3), k)
     if op == "NOP":
         return asm.nop()
     if op == "WAIT":
@@ -222,8 +242,11 @@ def generate_program(
             target = min(i + gap, n_blocks - 1)
             if target <= i:
                 target = min(i + 1, n_blocks - 1)
-            cond = rng.choice([asm.COND_JMP, asm.COND_BEQ, asm.COND_BNE])
-            block_types.append({"kind": _BLOCK_BRANCH, "cond": cond})
+            cond = rng.choice([asm.COND_JMP, asm.COND_BEQ, asm.COND_BNE, "JR"])
+            if cond == "JR":
+                block_types.append({"kind": _BLOCK_JR, "reg": rng.randint(0, 3)})
+            else:
+                block_types.append({"kind": _BLOCK_BRANCH, "cond": cond})
             if target > i:
                 branch_targets[i] = target
             else:
@@ -269,8 +292,13 @@ def generate_program(
                 entries.append((loop_label if j == 0 else None,
                                  _gen_leaf_word(rng, max_delay_mantissa, max_wait_mantissa, forbid_write_reg=reg)))
             entries.append((None, (lambda L, loop_label=loop_label, reg=reg: asm.loop_(L[loop_label], reg))))
+        elif kind == _BLOCK_JR:
+            reg = bt["reg"]
+            tgt_label = target_labels[branch_targets[i]]
+            entries.append((label, (lambda L, reg=reg, tgt_label=tgt_label: asm.ldi(reg, L[tgt_label]))))
+            entries.append((None, asm.jr(reg)))
         elif kind == _BLOCK_CALL:
-            entries.append((label, (lambda L: asm.call(L["sub_start"]))))
+            entries.append((label, (lambda L: asm.call(L["sub_1"]))))
         elif kind == _BLOCK_CLOSURE:
             burst = bt["gen"](rng, f"cc{i}")
             first_label, first_word = burst[0]
@@ -283,11 +311,16 @@ def generate_program(
     entries.append((None, asm.halt()))
 
     if call_sites > 0:
-        sub_len = rng.randint(3, 10)
-        entries.append(("sub_start", _gen_leaf_word(rng, max_delay_mantissa, max_wait_mantissa)))
-        for _ in range(sub_len - 1):
-            entries.append((None, _gen_leaf_word(rng, max_delay_mantissa, max_wait_mantissa)))
-        entries.append((None, asm.ret()))
+        depth = rng.randint(1, asm.RET_DEPTH)
+        for k in range(1, depth + 1):
+            sub_len = rng.randint(3, 10)
+            call_at = rng.randint(1, sub_len - 1) if k < depth else None
+            for j in range(sub_len):
+                entries.append((f"sub_{k}" if j == 0 else None,
+                                _gen_leaf_word(rng, max_delay_mantissa, max_wait_mantissa)))
+                if j == call_at:
+                    entries.append((None, (lambda L, k=k: asm.call(L[f"sub_{k + 1}"]))))
+            entries.append((None, asm.ret()))
 
     words = asm.assemble(entries)
     assert len(words) <= PROGRAM_WORD_LIMIT, f"seed {seed}: program has {len(words)} words, limit {PROGRAM_WORD_LIMIT}"
@@ -301,6 +334,7 @@ _OPCODE_NAMES = {
     asm.OP_OUTB: "OUTB", asm.OP_INB: "INB", asm.OP_LOAD: "LOAD", asm.OP_STORE: "STORE",
     asm.OP_LOOP: "LOOP", asm.OP_CMP: "CMP", asm.OP_LOADX: "LOADX",
     asm.OP_XOR: "XOR", asm.OP_ADD: "ADD",
+    asm.OP_RR: "RR", asm.OP_ALUI: "ALUI", asm.OP_ALUI2: "ALUI2", asm.OP_CMPI: "CMPI",
 }
 
 
@@ -348,6 +382,18 @@ def disassemble(word: int) -> str:
         return f"LOOP {(rest >> 2) & 0x1FF}, R{rest & 0x3}"
     if opcode in (asm.OP_CMP, asm.OP_LOADX, asm.OP_XOR, asm.OP_ADD):
         return f"{name} R{rd}, R{(rest >> 7) & 0x3}"
+    if opcode == asm.OP_RR:
+        fn = rest & 0x7
+        rs = (rest >> 7) & 0x3
+        if fn == asm.RR_JR:
+            return f"JR R{rs}, page {(rest >> 3) & 1}"
+        if fn > asm.RR_JR:
+            return f"ILLEGAL(RR fn {fn}) operand={rest:#05x}"
+        return f"{('AND', 'OR', 'SUB', 'MOV', 'STOREX')[fn]} R{rd}, R{rs}"
+    if opcode in (asm.OP_ALUI, asm.OP_ALUI2, asm.OP_CMPI):
+        sel = (rest >> 8) & 1
+        mn = {asm.OP_ALUI: ("ANDI", "ORI"), asm.OP_ALUI2: ("XORI", "ADDI"), asm.OP_CMPI: ("CMPI", "CMPLTI")}[opcode][sel]
+        return f"{mn} R{rd}, {rest & 0xFF:#04x}"
     return f"{name} operand={rest:#05x}"
 
 
