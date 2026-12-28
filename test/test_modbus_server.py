@@ -158,9 +158,13 @@ async def test_modbus_server(dut):
     assert await transact(bus, frame(ADDR, 0x10, 0, 0, 0, 1, 2, 0, 1)) == [ADDR, 0x90, 0x01], "function 16 unsupported"
     # silent cases
     await transact(bus, rd(0, 1, addr=0x12), expect_reply=False)          # someone else's
-    bad = rd(0, 1)
-    bad[-1] ^= 0x40
-    await transact(bus, bad, expect_reply=False)                         # CRC error
+    # CRC errors chosen so the residue is nonzero in only one byte: the
+    # firmware must check both halves of it
+    for e_lo, e_hi in ((0x00, 0x0C), (0x03, 0x40)):
+        bad = rd(0, 1)
+        bad[-2] ^= e_lo
+        bad[-1] ^= e_hi
+        await transact(bus, bad, expect_reply=False)
     await transact(bus, rd(0, 1), expect_reply=False, gap_after=(2, 2 * CHAR))  # gap > 1.5 chars
     await transact(bus, wr(1, 0x7777, addr=0), expect_reply=False)       # broadcast write
     assert regs_of(await transact(bus, rd(0, 2))) == [0x1234, 0x7777], "broadcast write done"
