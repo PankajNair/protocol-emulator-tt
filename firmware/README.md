@@ -141,6 +141,25 @@ the brief.
   reply, Feature Abort, a broadcast, a NACKed reply resent, and an
   arbitration collision (the TV starts in the same cycle and wins; its
   frame comes out intact and the device retries).
+- `protocols/usb_i2c.asm` -- USB-to-I2C bridge. Enumerates as a USB 1.1
+  low-speed HID device with vendor-defined 8-byte reports (VID:PID
+  1209:0002), so any OS's HID driver reaches it. A command is an output
+  report sent with SET_REPORT: `[1, addr7, nwrite 0-4, nread 0-6,
+  w0..w3]`; after the control transfer the chip runs START, address+W,
+  the writes, then a repeated START, address+R and the reads (ACKing all
+  but the last), STOP, on SDA/SCL = pins 2/3 (open-drain, 100 kHz, clock
+  stretching honoured). The result `[status, n, r0..r5]` (0 ok, 1 address
+  NACK, 2 data NACK, 3 bad command) is the next input report on EP 0x81,
+  NAKed until ready. Single-threaded on purpose: USB low-speed needs an
+  answer within 7.5 bit times, which a second busy thread would double,
+  so the I2C transaction runs in the gap after the control transfer
+  (under 1.3 ms, inside the declared 10 ms polling interval). The USB
+  side is `usb_kbd.asm`'s. Verified by `test/test_usb_i2c.py`: the USB
+  host model (every packet's CRC, toggle, bit rate and turnaround
+  checked) enumerates it and runs seven commands against an independent
+  I2C target model (write, write-then-read with repeated START, a pure
+  read, an absent address, a data NACK, a bad command, clock
+  stretching).
 - `protocols/lin_responder.asm` -- LIN 2.x responder (slave) node,
   19200 baud, TX/RX on pins 2/3 to a LIN transceiver: break detection
   (>= 11 dominant bits), sync, protected identifier, enhanced checksum;

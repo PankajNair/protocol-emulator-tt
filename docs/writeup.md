@@ -121,6 +121,7 @@ protocol's own specification. These are not loopback tests.
 | Modbus RTU | server over RS-485 | 19200 | silence framing, CRC-16, exception codes, broadcast |
 | SD card | SPI-mode reader | ~390 kHz | start-up sequence, CRC7 commands, block reads with CRC16 check |
 | HDMI-CEC | device (Playback 1) | ~417 bit/s, ms timing | ACK, replies, Feature Abort, arbitration, retries |
+| USB to I2C | HID device + I2C controller | 1.5 Mbit/s / 100 kHz | a PC drives I2C through the chip, like an MCP2221 |
 | LIN 2.x | responder node | 19200 | break, PID parity, enhanced checksum; see below |
 | **I2C to UART bridge** | **two threads at once** | 100/400 kHz in, 57600 out | each byte written over I2C appears on the UART while the I2C bus stays live |
 

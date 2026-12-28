@@ -48,7 +48,8 @@ protocol is a new program, loaded by the host after fabrication.
   driver, a 1-Wire controller, an NEC IR remote transmitter and a PS/2
   keyboard receiver. Written after the instruction set was final: a LIN
   responder, a Modbus RTU server (RS-485), an SD card reader (SPI mode)
-  and an HDMI-CEC device, plus an I2C-to-UART bridge running both
+  an HDMI-CEC device and a USB-to-I2C bridge (a HID device a PC drives
+  I2C through), plus an I2C-to-UART bridge running both
   protocols at once on the two hardware threads. Each is verified in
   simulation against an independent
   model of the other end.
