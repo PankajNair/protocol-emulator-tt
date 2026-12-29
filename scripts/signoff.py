@@ -162,7 +162,7 @@ def main() -> int:
         ("directed", lambda: gate_cocotb("make -C test -B", 1200)),
         ("pytest", lambda: gate_pytest(300)),
         ("spec", lambda: gate_cocotb("make -C test spec", 900)),
-        ("slow_protocols", lambda: gate_cocotb("make -C test slow", 900)),
+        ("slow_protocols", lambda: gate_cocotb("make -C test slow", 14400)),
         # two hardware threads: every commit replayed on golden_threads.py
         ("threads_random", lambda: gate_cocotb("make -C test threads SEEDS=100", 1800)),
         ("board", lambda: gate_cocotb("make -C test board", 1800)),

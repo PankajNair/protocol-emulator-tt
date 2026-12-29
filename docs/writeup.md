@@ -118,12 +118,18 @@ protocol's own specification. These are not loopback tests.
 | PS/2 | keyboard receiver | device clock | inhibits the device while busy |
 | NEC IR | transmitter | 38 kHz carrier made in firmware | |
 | WS2812 | LED chain | 800 kHz | 20 instructions |
+| Modbus RTU | server over RS-485 | 19200 | silence framing, CRC-16, exception codes, broadcast |
+| SD card | SPI-mode reader | ~390 kHz | start-up sequence, CRC7 commands, block reads with CRC16 check |
+| HDMI-CEC | device (Playback 1) | ~417 bit/s, ms timing | ACK, replies, Feature Abort, arbitration, retries |
+| USB to I2C | HID device + I2C controller | 1.5 Mbit/s / 100 kHz | a PC drives I2C through the chip, like an MCP2221 |
 | LIN 2.x | responder node | 19200 | break, PID parity, enhanced checksum; see below |
 | **I2C to UART bridge** | **two threads at once** | 100/400 kHz in, 57600 out | each byte written over I2C appears on the UART while the I2C bus stays live |
 
 Several of these were not planned when the instruction set was fixed:
 
 - WS2812, 1-Wire, NEC IR, PS/2, SWD, JTAG, CAN and USB;
+- LIN, Modbus RTU, SD cards and HDMI-CEC, written after ISA v2 and the
+  threads were final;
 - the I2C and SPI targets, where the chip follows a clock it does not
   control.
 

@@ -103,4 +103,4 @@ board:
 # own gate.
 .PHONY: slow
 slow:
-	$(MAKE) COCOTB_TEST_MODULES=test_nec_ir,test_can,test_can_rx,test_can_rx_engine,test_i2c_target,test_lin_responder
+	$(MAKE) COCOTB_TEST_MODULES=test_nec_ir,test_can,test_can_rx,test_can_rx_engine,test_i2c_target,test_lin_responder,test_modbus_server,test_sd_spi,test_hdmi_cec,test_usb_i2c

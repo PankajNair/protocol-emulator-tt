@@ -97,6 +97,69 @@ the brief.
   independent UART receiver decodes pin 2, at 100 and 400 kHz, with the
   I2C bus kept busy while the UART is still sending; worst UART edge 7%
   of a bit from the ideal grid (limit 10%).
+- `protocols/modbus_server.asm` -- Modbus RTU server (slave) at address
+  0x11, 19200 baud 8N2 (the spec's no-parity form), TX/RX on pins 2/3 and
+  an RS-485 driver enable on pin 0 (high only while replying). Eight
+  16-bit holding registers: function 03 (read, quantity 1-8 here, 1-125
+  accepted by the range checks) and 06 (write, echoed); exception 01 for
+  any other function, 02 for a register out of range, 03 for a bad
+  quantity; broadcast (address 0) writes done silently, reads never
+  answered. Frames are delimited by silence as RTU defines: 3.5
+  characters before a frame, a gap over 1.5 characters inside one drops
+  it. CRC-16/MODBUS bit by bit (`AND`/`XOR`/`SHIFT`); a frame is good if
+  the CRC over all of it, its CRC included, is 0. Verified by
+  `test/test_modbus_server.py` against a client model written from the
+  Modbus serial-line spec, with its own CRC: reads, writes, the three
+  exception codes, a foreign address, a bad CRC, a frame broken by a
+  2-character gap (dropped), a 1-character gap (accepted), broadcast
+  write and read, and that the driver is enabled only while replying.
+- `protocols/sd_spi.asm` -- SD card reader in SPI mode (pins as
+  `spi.asm`): 80 start-up clocks, CMD0, CMD8 (v2 check), CMD55+ACMD41
+  until ready, CMD58 (OCR, CCS: SDHC block addressing or SDSC byte
+  addressing), then CMD17 single-block reads on request; the 512 bytes
+  go to the host and the CRC16 is checked. Every command carries a
+  computed CRC7. Its subroutines live in the data region (`.org`).
+  Verified by `test/test_sd_spi.py` against a card model written from
+  the SD Physical Layer spec (stricter than a real card: it checks every
+  command's CRC7), with random response and data-token delays, for both
+  SDHC and SDSC, including a corrupted data CRC (reported as status 6).
+- `protocols/hdmi_cec.asm` -- HDMI-CEC device, logical address 4
+  (Playback Device 1), physical address 1.0.0.0, on one open-drain pin
+  (0). Receives any message (start bit by its 3.5-3.9 ms low, bits by
+  their low time, sampled at 1.05 ms), ACKs every block of a message
+  addressed to it (ACK bit held low to 1.5 ms), leaves broadcasts and
+  others' messages alone. Answers Give OSD Name ("PE"), Give Device
+  Power Status, Get CEC Version and Give Physical Address (a broadcast
+  Report Physical Address); any other opcode addressed to it gets a
+  Feature Abort, never for a broadcast or a Feature Abort. Sends as an
+  initiator: waits 7 bit periods of free line, checks the line at every
+  1 bit it sends and stops if another initiator holds it low (lost
+  arbitration), and retries up to 5 times after a loss or a NACK.
+  Verified by `test/test_hdmi_cec.py` against a TV model written from
+  the CEC spec that decodes the device's frames from line edges alone
+  and checks every timing against the spec's windows: polls, every
+  reply, Feature Abort, a broadcast, a NACKed reply resent, and an
+  arbitration collision (the TV starts in the same cycle and wins; its
+  frame comes out intact and the device retries).
+- `protocols/usb_i2c.asm` -- USB-to-I2C bridge. Enumerates as a USB 1.1
+  low-speed HID device with vendor-defined 8-byte reports (VID:PID
+  1209:0002), so any OS's HID driver reaches it. A command is an output
+  report sent with SET_REPORT: `[1, addr7, nwrite 0-4, nread 0-6,
+  w0..w3]`; after the control transfer the chip runs START, address+W,
+  the writes, then a repeated START, address+R and the reads (ACKing all
+  but the last), STOP, on SDA/SCL = pins 2/3 (open-drain, 100 kHz, clock
+  stretching honoured). The result `[status, n, r0..r5]` (0 ok, 1 address
+  NACK, 2 data NACK, 3 bad command) is the next input report on EP 0x81,
+  NAKed until ready. Single-threaded on purpose: USB low-speed needs an
+  answer within 7.5 bit times, which a second busy thread would double,
+  so the I2C transaction runs in the gap after the control transfer
+  (under 1.3 ms, inside the declared 10 ms polling interval). The USB
+  side is `usb_kbd.asm`'s. Verified by `test/test_usb_i2c.py`: the USB
+  host model (every packet's CRC, toggle, bit rate and turnaround
+  checked) enumerates it and runs seven commands against an independent
+  I2C target model (write, write-then-read with repeated START, a pure
+  read, an absent address, a data NACK, a bad command, clock
+  stretching).
 - `protocols/lin_responder.asm` -- LIN 2.x responder (slave) node,
   19200 baud, TX/RX on pins 2/3 to a LIN transceiver: break detection
   (>= 11 dominant bits), sync, protected identifier, enhanced checksum;

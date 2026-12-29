@@ -28,6 +28,10 @@ protocol is a new program, loaded by the host after fabrication.
 - **RTL:** complete (`src/`): sequencer core, pin control, boot loader,
   IHP 1 KB SRAM macro, and a serial engine for protocols too fast to
   bit-bang ([docs/serial_engine.md](docs/serial_engine.md)).
+- **Two hardware threads** ([docs/threads.md](docs/threads.md)): two
+  programs run at once, each with its own registers, flag, return stack
+  and timer; a thread blocked in `WAIT`/`DELAY`/`SRX` gives its turns to
+  the other.
 - **USB:** with the serial engine, the chip enumerates as a USB 1.1
   low-speed HID keyboard and types a line of text
   (`firmware/protocols/usb_kbd.asm`), verified against an independent
@@ -42,9 +46,14 @@ protocol is a new program, loaded by the host after fabrication.
   IDCODE), a JTAG host (IEEE 1149.1: scan-chain IDCODEs, BYPASS, data
   registers), a WS2812 LED
   driver, a 1-Wire controller, an NEC IR remote transmitter and a PS/2
-  keyboard receiver. Each is verified in simulation against an independent
+  keyboard receiver. Written after the instruction set was final: a LIN
+  responder, a Modbus RTU server (RS-485), an SD card reader (SPI mode)
+  an HDMI-CEC device and a USB-to-I2C bridge (a HID device a PC drives
+  I2C through), plus an I2C-to-UART bridge running both
+  protocols at once on the two hardware threads. Each is verified in
+  simulation against an independent
   model of the other end.
-- **Verification:** `make signoff`, 16 gates, `STABLE` on the nightly
+- **Verification:** `make signoff`, 17 gates, `STABLE` on the nightly
   run. See [docs/verification.md](docs/verification.md).
 - **Physical design:** hardened through the Tiny Tapeout flow on IHP
   SG13CMOS5L, the competition process: timing met at 50 MHz in all
