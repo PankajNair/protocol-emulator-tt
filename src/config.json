@@ -32,6 +32,16 @@
   "DESIGN_REPAIR_MAX_WIRE_LENGTH": 200,
   "GRT_DESIGN_REPAIR_MAX_WIRE_LENGTH": 200,
 
+  "//": "Slew: after routing, the minimum-size gates driving the SRAM's A_DIN pins",
+  "//": "came out above the macro's characterized slew at the slow corner (0.83 ns",
+  "//": "against 0.595 on A_DIN[4], run 52512003428), although the estimates during",
+  "//": "repair were inside it. A design-wide 0.35 ns transition target and wider",
+  "//": "repair margins leave room for the difference between estimated and",
+  "//": "extracted parasitics. Area is not a constraint (about 15% utilization).",
+  "MAX_TRANSITION_CONSTRAINT": 0.35,
+  "DESIGN_REPAIR_MAX_SLEW_PCT": 30,
+  "GRT_DESIGN_REPAIR_MAX_SLEW_PCT": 30,
+
   "//": "RUN_LINTER, LINTER_INCLUDE_PDK_MODELS - Disabling the linter is not recommended!",
   "RUN_LINTER": 1,
   "LINTER_INCLUDE_PDK_MODELS": 1,
