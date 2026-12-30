@@ -32,6 +32,18 @@
   "DESIGN_REPAIR_MAX_WIRE_LENGTH": 200,
   "GRT_DESIGN_REPAIR_MAX_WIRE_LENGTH": 200,
 
+  "//": "Slew: after routing, the minimum-size gates driving the SRAM's A_DIN pins",
+  "//": "came out above the macro's characterized slew at the slow corner (0.83 ns",
+  "//": "against 0.595 on A_DIN[4], run 52512003428), although the estimates during",
+  "//": "repair were inside it. Placement and routing repair against a 0.35 ns",
+  "//": "design-wide transition (pnr.sdc) with wider margins, which leaves room for",
+  "//": "the difference between estimated and extracted parasitics; signoff STA",
+  "//": "(signoff.sdc) is the default SDC alone, so it checks the libraries' own limits.",
+  "PNR_SDC_FILE": "dir::pnr.sdc",
+  "SIGNOFF_SDC_FILE": "dir::signoff.sdc",
+  "DESIGN_REPAIR_MAX_SLEW_PCT": 30,
+  "GRT_DESIGN_REPAIR_MAX_SLEW_PCT": 30,
+
   "//": "RUN_LINTER, LINTER_INCLUDE_PDK_MODELS - Disabling the linter is not recommended!",
   "RUN_LINTER": 1,
   "LINTER_INCLUDE_PDK_MODELS": 1,
